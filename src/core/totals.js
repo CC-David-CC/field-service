@@ -9,16 +9,16 @@
  */
 import { roundCents } from './money.js';
 
-export function lineTotal(item) {
+export function lineTotal(item, options) {
   const qty = Number(item?.qty) || 0;
   const price = Number(item?.unitPrice) || 0;
-  return roundCents(qty * price);
+  return roundCents(qty * price, options);
 }
 
-export function lineCost(item) {
+export function lineCost(item, options) {
   const qty = Number(item?.qty) || 0;
   const cost = Number(item?.unitCost) || 0;
-  return roundCents(qty * cost);
+  return roundCents(qty * cost, options);
 }
 
 /** Optional items only count once the client (or you) selected them. */
@@ -26,30 +26,30 @@ export function isIncluded(item) {
   return !item?.optional || item?.selected === true;
 }
 
-export function discountAmount(subtotal, discount) {
+export function discountAmount(subtotal, discount, options) {
   if (!discount || !discount.value) return 0;
   const raw = discount.type === 'pct'
-    ? roundCents((subtotal * Math.min(100, Math.max(0, Number(discount.value)))) / 100)
+    ? roundCents((subtotal * Math.min(100, Math.max(0, Number(discount.value)))) / 100, options)
     : Math.round(Number(discount.value));
   return Math.max(0, Math.min(subtotal, raw));
 }
 
-export function computeTotals(doc = {}) {
+export function computeTotals(doc = {}, options) {
   const items = (doc.items || []).filter(isIncluded);
-  const subtotal = items.reduce((s, it) => s + lineTotal(it), 0);
-  const taxableBase = items.filter((it) => it.taxable !== false).reduce((s, it) => s + lineTotal(it), 0);
-  const cost = items.reduce((s, it) => s + lineCost(it), 0);
-  const discount = discountAmount(subtotal, doc.discount);
+  const subtotal = items.reduce((s, it) => s + lineTotal(it, options), 0);
+  const taxableBase = items.filter((it) => it.taxable !== false).reduce((s, it) => s + lineTotal(it, options), 0);
+  const cost = items.reduce((s, it) => s + lineCost(it, options), 0);
+  const discount = discountAmount(subtotal, doc.discount, options);
   // Spread the discount proportionally so tax only applies to the
   // discounted taxable share.
-  const taxableAfterDiscount = subtotal > 0 ? taxableBase - roundCents((discount * taxableBase) / subtotal) : 0;
+  const taxableAfterDiscount = subtotal > 0 ? taxableBase - roundCents((discount * taxableBase) / subtotal, options) : 0;
   const rate = Number(doc.taxRate) || 0;
-  const tax = rate > 0 ? roundCents((taxableAfterDiscount * rate) / 100) : 0;
+  const tax = rate > 0 ? roundCents((taxableAfterDiscount * rate) / 100, options) : 0;
   const total = subtotal - discount + tax;
   let deposit = 0;
   if (doc.deposit && doc.deposit.value) {
     deposit = doc.deposit.type === 'pct'
-      ? roundCents((total * Math.min(100, Number(doc.deposit.value))) / 100)
+      ? roundCents((total * Math.min(100, Number(doc.deposit.value))) / 100, options)
       : Math.min(total, Math.round(Number(doc.deposit.value)));
     deposit = Math.max(0, deposit || 0);
   }

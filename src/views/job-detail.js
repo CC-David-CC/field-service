@@ -18,7 +18,7 @@ import { timeline } from './docview.js';
 import { visitDialog } from './visit-dialog.js';
 import { entryMinutes } from './timesheets-core.js';
 import { attachmentsCard } from './attachments.js';
-import { deleteAttachments } from '../files.js';
+import { currentProjectFiles, deleteAttachments } from '../files.js';
 
 function visitLabel(date, today) {
   const rel = relativeDay(date, today);
@@ -28,6 +28,7 @@ function visitLabel(date, today) {
 
 export function render(ctx) {
   const store = app.store;
+  const fileScope = currentProjectFiles();
   const id = ctx.params.id;
   let showAllDone = false;
   let showAllOpen = false;
@@ -125,7 +126,7 @@ export function render(ctx) {
               const undo = removeDoc(store, 'jobs', job.id);
               navigate('/jobs');
               // Its files go once Undo is no longer on offer.
-              toast('Job deleted', { action: { label: 'Undo', run: undo }, onDismiss: () => !store.get('jobs', job.id) && deleteAttachments([job]) });
+              toast('Job deleted', { action: { label: 'Undo', run: undo }, onDismiss: () => !store.get('jobs', job.id) && deleteAttachments([job], { store, files: fileScope }) });
             },
           },
         ],

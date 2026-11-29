@@ -4,7 +4,7 @@ import { newId } from './core/ids.js';
 
 const MAX_EDGE = 2000;
 const MAX_BYTES = 25 * 1024 * 1024;
-const memory = new Map(); // demo: path -> Blob
+let memory = new Map(); // demo: path -> Blob
 const urlCache = new Map(); // path -> object URL
 const loading = new Map(); // path -> promise of an object URL
 
@@ -45,14 +45,18 @@ function safeName(name) {
 }
 
 /** Upload one File; resolves the attachment reference. */
-export async function saveFile(file, folder = 'files') {
+export function currentProjectFiles() {
+  return memory;
+}
+
+export async function saveFile(file, folder = 'files', files = memory) {
   // Checked after shrinking: a 40 MB phone photo becomes a few hundred KB.
   const blob = await shrinkImage(file);
   if (blob.size > MAX_BYTES) throw new Error(`${file.name} is larger than 25 MB.`);
   const id = newId();
   const name = safeName(file.name);
   const path = `${folder}/${id}-${name}`;
-  memory.set(path, blob);
+  files.set(path, blob);
   return { id, name: file.name, type: blob.type || file.type, size: blob.size, path, createdAt: new Date().toISOString() };
 }
 
@@ -61,7 +65,10 @@ export async function fileUrl(att) {
   if (urlCache.has(att.path)) return urlCache.get(att.path);
   // A thumbnail redrawn, or opened, while it is still downloading shares
   // that download instead of starting another.
-  if (!loading.has(att.path)) loading.set(att.path, loadUrl(att).finally(() => loading.delete(att.path)));
+  if (!loading.has(att.path)) {
+    const load = loadUrl(att).finally(() => { if (loading.get(att.path) === load) loading.delete(att.path); });
+    loading.set(att.path, load);
+  }
   return loading.get(att.path);
 }
 
@@ -74,8 +81,9 @@ async function loadUrl(att) {
   return url;
 }
 
-export async function deleteFile(att) {
-  memory.delete(att.path);
+export async function deleteFile(att, files = memory) {
+  files.delete(att.path);
+  if (files !== memory) return;
   const url = urlCache.get(att.path);
   if (url) URL.revokeObjectURL(url);
   urlCache.delete(att.path);
@@ -87,14 +95,13 @@ export async function deleteFile(att) {
  * attached elsewhere (copies made by older versions shared their files).
  * Never throws.
  */
-export function deleteAttachments(records) {
-  const inUse = filesInUse();
-  for (const rec of records) for (const att of rec?.attachments || []) if (!inUse.has(att.path)) deleteFile(att).catch(() => {});
+export function deleteAttachments(records, { store = app.store, files = memory } = {}) {
+  const inUse = filesInUse(store);
+  for (const rec of records) for (const att of rec?.attachments || []) if (!inUse.has(att.path)) deleteFile(att, files).catch(() => {});
 }
 
 /** Paths of every file a record still points to. */
-export function filesInUse() {
-  const store = app.store;
+export function filesInUse(store = app.store) {
   const inUse = new Set();
   for (const coll of ['clients', 'requests', 'quotes', 'jobs', 'invoices']) for (const r of store.all(coll)) for (const a of r.attachments || []) inUse.add(a.path);
   for (const x of store.all('expenses')) if (x.receipt) inUse.add(x.receipt.path);
@@ -110,7 +117,8 @@ export function formatBytes(n) {
 
 export function replaceProjectFiles(files) {
   for(const url of urlCache.values()) URL.revokeObjectURL(url);
-  urlCache.clear();memory.clear();
-  for(const [path,blob] of files) memory.set(path,blob);
+  urlCache.clear();
+  loading.clear();
+  memory = files;
 }
-export function projectFile(path){return memory.get(path);}
+export function projectFile(path, files = memory) { return files.get(path); }

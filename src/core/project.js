@@ -5,6 +5,10 @@ export function validateProjectBackup(backup) {
   const problem = validateBackup(backup);
   if (problem || backup.version !== 1) throw new Error(problem || 'Invalid Field Service backup version.');
   const { collections } = backup;
+  const currency = backup.settings?.currency;
+  if (currency !== undefined && (typeof currency !== 'string' || !/^[A-Z]{3}$/.test(currency))) {
+    throw new Error('Invalid Field Service currency.');
+  }
   for (const name of COLLECTIONS) {
     const rows = collections[name];
     if (!Array.isArray(rows) || rows.some(({ id }) => !id) || new Set(rows.map(({ id }) => id)).size !== rows.length) {

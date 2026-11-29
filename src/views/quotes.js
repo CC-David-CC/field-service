@@ -6,7 +6,7 @@ import { renderList } from './listview.js';
 import { quoteStatus } from '../core/status.js';
 import { computeTotals } from '../core/totals.js';
 import { clientName, formatAddress, pluralize } from '../core/format.js';
-import { addDays, formatDate, localDate } from '../core/dates.js';
+import { addDays, formatDate } from '../core/dates.js';
 import { clientLink, money } from './common.js';
 import { formatMoneyShort } from '../core/money.js';
 
@@ -34,7 +34,7 @@ export function render(ctx) {
     ],
     stats: (all, statusOf) => {
       const since = addDays(app.today(), -30);
-      const recent = all.filter((q) => localDate(q.sentAt) >= since);
+      const recent = all.filter((q) => app.localDate(q.sentAt) >= since);
       const converted = recent.filter((q) => ['approved', 'converted'].includes(statusOf(q)));
       const sum = (list) => list.reduce((s, q) => s + total(q), 0);
       const awaiting = all.filter((q) => statusOf(q) === 'awaiting_response');

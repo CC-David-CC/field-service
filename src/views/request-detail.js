@@ -14,12 +14,13 @@ import { requestToQuote, requestToJob } from '../core/workflow.js';
 import { clientCard, notesCard, teamAvatars, teamNames } from './common.js';
 import { timeline } from './docview.js';
 import { attachmentsCard } from './attachments.js';
-import { deleteAttachments } from '../files.js';
+import { currentProjectFiles, deleteAttachments } from '../files.js';
 
 const TIME_LABEL = { any: 'Any time', morning: 'Morning', afternoon: 'Afternoon', evening: 'Evening' };
 
 export function render(ctx) {
   const store = app.store;
+  const fileScope = currentProjectFiles();
   const id = ctx.params.id;
   const body = ctx.live(() => {
     const r = store.get('requests', id);
@@ -67,7 +68,7 @@ export function render(ctx) {
               if (!(await confirmDialog({ title: `Delete request #${r.number}?`, message: 'This permanently deletes the request and its assessment.', confirmLabel: 'Delete request', danger: true }))) return;
               const removed = store.remove('requests', r.id);
               navigate('/requests');
-              toast('Request deleted', { action: { label: 'Undo', run: () => store.restore('requests', removed) }, onDismiss: () => !store.get('requests', r.id) && deleteAttachments([removed]) });
+              toast('Request deleted', { action: { label: 'Undo', run: () => store.restore('requests', removed) }, onDismiss: () => !store.get('requests', r.id) && deleteAttachments([removed], { store, files: fileScope }) });
             },
           },
         ],

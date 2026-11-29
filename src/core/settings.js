@@ -1,3 +1,5 @@
+export const CURRENCIES = ['USD', 'CAD', 'EUR', 'GBP', 'AUD', 'NZD', 'ZAR', 'INR', 'MXN', 'BRL', 'JPY', 'CHF', 'SEK', 'NOK', 'DKK'];
+
 /** Business-wide settings, stored as one small KV item. */
 
 export function defaultSettings() {

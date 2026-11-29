@@ -1,3 +1,4 @@
+import { CURRENCIES } from '../core/settings.js';
 /** Settings: business, products and services, team, taxes, documents, data. */
 import { h } from '../ui/dom.js';
 import { icon } from '../ui/icons.js';
@@ -120,7 +121,7 @@ function businessSection() {
       h('div.card-head', h('h2.grow', 'Regional and schedule')),
       h(
         'div.card-body.form-grid',
-        field('Currency', select({ name: 'currency', value: s.currency, options: ['USD', 'CAD', 'EUR', 'GBP', 'AUD', 'NZD', 'ZAR', 'INR', 'MXN', 'BRL', 'JPY', 'CHF', 'SEK', 'NOK', 'DKK'].map((x) => ({ value: x, label: x })) })),
+        field('Currency', select({ name: 'currency', value: s.currency, disabled: !!app.branch, options: [...new Set([...CURRENCIES, s.currency])].map((x) => ({ value: x, label: x })) })),
         field('Week starts on', select({ name: 'weekStart', value: String(s.weekStart || 0), options: [{ value: '0', label: 'Sunday' }, { value: '1', label: 'Monday' }, { value: '6', label: 'Saturday' }] })),
         field('Workday starts', textInput({ name: 'workStart', type: 'time', value: s.workday?.start || '07:00' })),
         field('Workday ends', textInput({ name: 'workEnd', type: 'time', value: s.workday?.end || '18:00' })),
@@ -133,7 +134,7 @@ function businessSection() {
     const g = (k) => String(fd.get(k) || '').trim();
     return {
       company: { name: g('name'), phone: g('phone'), email: g('email'), website: g('website'), taxId: g('taxId'), address: g('address') },
-      currency: g('currency'),
+      currency: app.branch ? s.currency : g('currency'),
       weekStart: Number(g('weekStart')),
       workday: { start: g('workStart') || '07:00', end: g('workEnd') || '18:00' },
     };

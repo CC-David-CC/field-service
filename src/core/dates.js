@@ -27,8 +27,11 @@ export function isTime(s) {
   return typeof s === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(s);
 }
 
-export function today(now = new Date()) {
-  return toISODate(now);
+export function today(now = new Date(), timeZone) {
+  if (!timeZone) return toISODate(now);
+  const parts = fmt({ timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }, 'en-GB').formatToParts(now);
+  const value = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  return `${value.year}-${value.month}-${value.day}`;
 }
 
 export function addDays(iso, n) {
@@ -91,11 +94,11 @@ export function minutesToTime(min) {
 }
 
 const fmtCache = new Map();
-function fmt(opts) {
-  const key = JSON.stringify(opts);
+function fmt(opts, locale) {
+  const key = JSON.stringify([locale, opts]);
   let f = fmtCache.get(key);
   if (!f) {
-    f = new Intl.DateTimeFormat(undefined, opts);
+    f = new Intl.DateTimeFormat(locale, opts);
     fmtCache.set(key, f);
   }
   return f;
@@ -105,12 +108,12 @@ function fmt(opts) {
  * The local calendar date of a date or a timestamp. A record created at
  * 2026-10-13T02:30Z was created on Oct 12 for someone in UTC-7.
  */
-export function localDate(value) {
+export function localDate(value, timeZone) {
   if (!value) return '';
   const s = String(value);
   if (s.length <= 10) return s;
   const d = new Date(s);
-  return Number.isNaN(d.getTime()) ? s.slice(0, 10) : toISODate(d);
+  return Number.isNaN(d.getTime()) ? s.slice(0, 10) : today(d, timeZone);
 }
 
 /** "Oct 12, 2026" (also accepts a timestamp, shown as its local date) */

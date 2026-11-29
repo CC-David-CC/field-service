@@ -4,7 +4,7 @@ import { icon } from '../ui/icons.js';
 import { app } from '../app.js';
 import { openDialog, confirmDialog } from '../ui/dialog.js';
 import { toast } from '../ui/toast.js';
-import { saveFile, fileUrl, deleteFile, isImage, formatBytes, filesInUse } from '../files.js';
+import { currentProjectFiles, saveFile, fileUrl, deleteFile, isImage, formatBytes, filesInUse } from '../files.js';
 
 const io = typeof IntersectionObserver === 'function'
   ? new IntersectionObserver((entries) => {
@@ -26,6 +26,7 @@ function showUploading(key) {
 
 export function attachmentsCard(coll, record, { title = 'Files and photos', folder } = {}) {
   const store = app.store;
+  const fileScope = currentProjectFiles();
   const list = record.attachments || [];
   const key = `${coll}:${record.id}`;
   const input = h('input', { type: 'file', multiple: true, accept: 'image/*,application/pdf,.doc,.docx,.xls,.xlsx,.csv,.txt', hidden: true });
@@ -38,7 +39,7 @@ export function attachmentsCard(coll, record, { title = 'Files and photos', fold
     showUploading(key);
     for (const f of files) {
       try {
-        added.push(await saveFile(f, folder || `files/${coll}`));
+        added.push(await saveFile(f, folder || `files/${coll}`, fileScope));
       } catch (err) {
         toast(err?.message || `Could not upload ${f.name}`, { type: 'error' });
       }
@@ -95,7 +96,7 @@ export function attachmentsCard(coll, record, { title = 'Files and photos', fold
             if (!(await confirmDialog({ title: `Remove ${att.name}?`, message: 'The file is deleted from your storage.', confirmLabel: 'Remove', danger: true }))) return;
             store.patch(coll, record.id, (r) => ((r.attachments = (r.attachments || []).filter((a) => a.id !== att.id)), r));
             // A copy made by an older version may share this file.
-            if (!filesInUse().has(att.path)) deleteFile(att).catch(() => toast('The file reference was removed, but deleting it from storage failed.', { type: 'error' }));
+            if (!filesInUse(store).has(att.path)) deleteFile(att, fileScope).catch(() => toast('The file reference was removed, but deleting it from storage failed.', { type: 'error' }));
           },
         },
         icon('x', 14),

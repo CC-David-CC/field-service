@@ -2,7 +2,7 @@
  * Shared runtime context: the store, the signed-in user, and helpers views
  * use often. Set once at boot.
  */
-import { today as todayISO } from './core/dates.js';
+import { today as todayISO, localDate } from './core/dates.js';
 
 export const app = {
   store: null,
@@ -12,7 +12,9 @@ export const app = {
   avatarUrl: null,
   team: null, // { url, role, business } when working in a team business
   workspaces: null,
-  today: () => todayISO(),
+  branch: null,
+  today: () => todayISO(undefined, app.branch?.zone),
+  localDate: (stamp) => localDate(stamp, app.branch?.zone),
   settings: () => app.store.state.settings,
 };
 

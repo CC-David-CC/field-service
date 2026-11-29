@@ -5,7 +5,7 @@ import { statusPill } from '../ui/components.js';
 import { renderList } from './listview.js';
 import { requestStatus } from '../core/status.js';
 import { clientName, formatAddress } from '../core/format.js';
-import { formatDate, addDays, timeAgo, localDate } from '../core/dates.js';
+import { formatDate, addDays, timeAgo } from '../core/dates.js';
 
 const OPEN = ['new', 'assessment_scheduled', 'assessment_overdue', 'assessment_complete'];
 
@@ -30,7 +30,7 @@ export function render(ctx) {
     ],
     stats: (all, statusOf) => {
       const since = addDays(app.today(), -30);
-      const recent = all.filter((r) => localDate(r.createdAt) >= since);
+      const recent = all.filter((r) => app.localDate(r.createdAt) >= since);
       const converted = recent.filter((r) => statusOf(r) === 'converted');
       return [
         { label: 'New', value: String(all.filter((r) => statusOf(r) === 'new').length), sub: 'Waiting for a reply', filter: 'new' },

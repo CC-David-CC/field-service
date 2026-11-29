@@ -21,13 +21,18 @@ let defaults = { currency: 'USD', locale: undefined };
 // what can be paid.
 let unit = 1;
 
+const units = new Map();
+
 function minorUnit(currency) {
-  try {
-    const digits = new Intl.NumberFormat('en', { style: 'currency', currency }).resolvedOptions().maximumFractionDigits;
-    return 10 ** Math.max(0, 2 - digits);
-  } catch {
-    return 1;
+  if (!units.has(currency)) {
+    let step = 1;
+    try {
+      const digits = new Intl.NumberFormat('en', { style: 'currency', currency }).resolvedOptions().maximumFractionDigits;
+      step = 10 ** Math.max(0, 2 - digits);
+    } catch {}
+    units.set(currency, step);
   }
+  return units.get(currency);
 }
 
 export function setMoneyDefaults({ currency, locale } = {}) {
@@ -114,6 +119,7 @@ export function centsToInput(cents) {
 }
 
 /** Round half away from zero to whole cents (whole units for currencies without cents). */
-export function roundCents(value) {
-  return Math.sign(value) * Math.round(Math.abs(value) / unit) * unit || 0;
+export function roundCents(value, { currency } = {}) {
+  const step = currency ? minorUnit(currency) : unit;
+  return Math.sign(value) * Math.round(Math.abs(value) / step) * step || 0;
 }

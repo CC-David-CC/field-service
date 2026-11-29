@@ -343,7 +343,7 @@ export function render(ctx) {
         const visits = store.get('jobs', existing.id)?.visits || existing.visits || [];
         // Only a new schedule regenerates visits; otherwise visits moved,
         // added or reassigned one by one stay as they are.
-        if (JSON.stringify(sch) !== initialSchedule) draft.visits = buildVisits(sch.start ? sch : null, draft.assignees, visits);
+        if (JSON.stringify(sch) !== initialSchedule) draft.visits = buildVisits(sch.start ? sch : null, draft.assignees, visits, app.today());
         else if (JSON.stringify(draft.assignees) !== initialAssignees) draft.visits = visits.map((v) => (v.completedAt || v.invoiceId ? v : { ...v, assignees: [...draft.assignees] }));
         else draft.visits = visits;
         rec = store.put('jobs', applyEdits(store.get('jobs', existing.id) || existing, JSON.parse(initial), draft));

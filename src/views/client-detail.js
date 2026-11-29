@@ -10,14 +10,14 @@ import { toast } from '../ui/toast.js';
 import { clientName, clientSecondary, formatAddress, telHref, directionsUrl, pluralize } from '../core/format.js';
 import { clientStatus, requestStatus, quoteStatus, jobStatus, invoiceStatus, invoiceBalance } from '../core/status.js';
 import { computeTotals } from '../core/totals.js';
-import { formatDate, formatTimeRange, relativeDay, localDate } from '../core/dates.js';
+import { formatDate, formatTimeRange, relativeDay } from '../core/dates.js';
 import { clientBalance, clientLifetimeValue, clientRecords, deleteClientCascade } from '../core/workflow.js';
 import { agendaItems } from '../core/agenda.js';
 import { money, notesCard, teamAvatars } from './common.js';
 import { tagInput } from './client-form.js';
 import { PAYMENT_METHODS } from '../core/settings.js';
 import { attachmentsCard } from './attachments.js';
-import { deleteAttachments } from '../files.js';
+import { currentProjectFiles, deleteAttachments } from '../files.js';
 
 export function render(ctx) {
   const store = app.store;
@@ -56,9 +56,9 @@ export function render(ctx) {
     const invoices = store.all('invoices');
     const payments = store.all('payments');
     const rows = {
-      requests: rec.requests.map((r) => ({ href: `#/requests/${r.id}`, title: `Request #${r.number || ''}`, sub: r.title, date: localDate(r.createdAt), status: requestStatus(r, today), amount: null })),
-      quotes: rec.quotes.map((q) => ({ href: `#/quotes/${q.id}`, title: `Quote #${q.number}`, sub: q.title, date: localDate(q.createdAt), status: quoteStatus(q), amount: computeTotals(q).total })),
-      jobs: rec.jobs.map((j) => ({ href: `#/jobs/${j.id}`, title: `Job #${j.number}`, sub: j.title, date: j.schedule?.start || localDate(j.createdAt), status: jobStatus(j, today, invoices), amount: computeTotals(j).total })),
+      requests: rec.requests.map((r) => ({ href: `#/requests/${r.id}`, title: `Request #${r.number || ''}`, sub: r.title, date: app.localDate(r.createdAt), status: requestStatus(r, today), amount: null })),
+      quotes: rec.quotes.map((q) => ({ href: `#/quotes/${q.id}`, title: `Quote #${q.number}`, sub: q.title, date: app.localDate(q.createdAt), status: quoteStatus(q), amount: computeTotals(q).total })),
+      jobs: rec.jobs.map((j) => ({ href: `#/jobs/${j.id}`, title: `Job #${j.number}`, sub: j.title, date: j.schedule?.start || app.localDate(j.createdAt), status: jobStatus(j, today, invoices), amount: computeTotals(j).total })),
       invoices: rec.invoices.map((i) => ({ href: `#/invoices/${i.id}`, title: `Invoice #${i.number}`, sub: i.subject, date: i.issueDate, status: invoiceStatus(i, today, payments), amount: computeTotals(i).total })),
     };
     const closed = new Set(['archived', 'converted', 'completed', 'paid', 'bad_debt']);
@@ -181,7 +181,7 @@ function billingCard(client) {
     // A written-off balance is no longer owed, as in the current balance.
     ...invoices
       .filter((i) => i.badDebt && invoiceBalance(i, payments) > 0)
-      .map((i) => ({ date: localDate(i.badDebtAt) || i.dueDate || i.issueDate, kind: 'writeoff', label: `Written off, invoice #${i.number}`, href: `#/invoices/${i.id}`, amount: -invoiceBalance(i, payments) })),
+      .map((i) => ({ date: app.localDate(i.badDebtAt) || i.dueDate || i.issueDate, kind: 'writeoff', label: `Written off, invoice #${i.number}`, href: `#/invoices/${i.id}`, amount: -invoiceBalance(i, payments) })),
   ].sort((a, b) => (a.date || '').localeCompare(b.date || ''));
   let running = 0;
   for (const r of rows) {
@@ -301,6 +301,7 @@ function createMenu(anchor, client) {
 
 function moreMenu(anchor, client) {
   const store = app.store;
+  const fileScope = currentProjectFiles();
   openMenu(
     anchor,
     [
@@ -333,7 +334,7 @@ function moreMenu(anchor, client) {
           });
           if (!ok) return;
           deleteClientCascade(store, client.id);
-          deleteAttachments([client, ...Object.values(rec).flat()]);
+          deleteAttachments([client, ...Object.values(rec).flat()], { store, files: fileScope });
           navigate('/clients');
           toast('Client deleted');
         },

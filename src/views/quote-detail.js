@@ -14,10 +14,11 @@ import { quoteToJob, duplicateDoc, removeDoc } from '../core/workflow.js';
 import { clientCard, notesCard, money } from './common.js';
 import { documentSheet, printDocument, timeline } from './docview.js';
 import { attachmentsCard } from './attachments.js';
-import { deleteAttachments } from '../files.js';
+import { currentProjectFiles, deleteAttachments } from '../files.js';
 
 export function render(ctx) {
   const store = app.store;
+  const fileScope = currentProjectFiles();
   const id = ctx.params.id;
 
   const body = ctx.live(() => {
@@ -82,7 +83,7 @@ export function render(ctx) {
               if (!(await confirmDialog({ title: `Delete quote #${q.number}?`, message: 'This permanently deletes the quote. The client and any job made from it stay.', confirmLabel: 'Delete quote', danger: true }))) return;
               const undo = removeDoc(store, 'quotes', q.id);
               navigate('/quotes');
-              toast('Quote deleted', { action: { label: 'Undo', run: undo }, onDismiss: () => !store.get('quotes', q.id) && deleteAttachments([q]) });
+              toast('Quote deleted', { action: { label: 'Undo', run: undo }, onDismiss: () => !store.get('quotes', q.id) && deleteAttachments([q], { store, files: fileScope }) });
             },
           },
         ],

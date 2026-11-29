@@ -8,7 +8,7 @@ import { setQuery } from '../ui/router.js';
 import { toast } from '../ui/toast.js';
 import { clientName, clientSecondary, formatAddress, matches, primaryEmail, primaryPhone, pluralize } from '../core/format.js';
 import { clientStatus } from '../core/status.js';
-import { addDays, timeAgo, localDate } from '../core/dates.js';
+import { addDays, timeAgo } from '../core/dates.js';
 import { money, rememberSort, saveSort } from './common.js';
 import { clientBalance } from '../core/workflow.js';
 import { downloadText } from '../core/csv.js';
@@ -43,7 +43,7 @@ export function render(ctx) {
     const jobs = store.all('jobs');
     const invoices = store.all('invoices');
     const clients = store.all('clients');
-    const recent = clients.filter((c) => localDate(c.createdAt) >= since);
+    const recent = clients.filter((c) => app.localDate(c.createdAt) >= since);
     const leads = recent.filter((c) => clientStatus(c, { jobs, invoices }) === 'lead').length;
     const active = clients.filter((c) => clientStatus(c, { jobs, invoices }) === 'client_active').length;
     const owed = clients.reduce((s, c) => s + clientBalance(store, c.id), 0);

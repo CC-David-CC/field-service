@@ -10,7 +10,7 @@ import { clientName, matches, pluralize } from '../core/format.js';
 import { formatDate, startOfMonth, addMonths, endOfMonth } from '../core/dates.js';
 import { parseMoney } from '../core/money.js';
 import { money, rememberSort, saveSort } from './common.js';
-import { saveFile, deleteFile } from '../files.js';
+import { currentProjectFiles, saveFile, deleteFile } from '../files.js';
 import { preview } from './attachments.js';
 import { downloadText, toCSV } from '../core/csv.js';
 
@@ -116,6 +116,7 @@ export function render(ctx) {
 /** Create or edit an expense, with an optional receipt photo. */
 export function expenseDialog({ expense = null, jobId = null } = {}) {
   const store = app.store;
+  const fileScope = currentProjectFiles();
   const s = app.settings();
   const x = expense ? structuredClone(expense) : { date: app.today(), title: '', category: s.expenseCategories?.[0] || 'Materials', amount: 0, jobId, paidBy: '', reimbursable: false, notes: '', receipt: null };
   let receipt = x.receipt;
@@ -125,7 +126,7 @@ export function expenseDialog({ expense = null, jobId = null } = {}) {
   let closed = false;
   let saveBtn = null;
   const discardUpload = (att) => {
-    if (att && uploads.includes(att)) deleteFile(att).catch(() => {});
+    if (att && uploads.includes(att)) deleteFile(att, fileScope).catch(() => {});
   };
   const title = textInput({ value: x.title, placeholder: 'e.g. Mulch, 6 yards', required: true });
   const amount = moneyInput({ cents: x.amount });
@@ -154,9 +155,9 @@ export function expenseDialog({ expense = null, jobId = null } = {}) {
     // Saving now would leave the receipt off the expense.
     saveBtn.disabled = true;
     try {
-      const att = await saveFile(f, 'receipts');
+      const att = await saveFile(f, 'receipts', fileScope);
       // Closed while uploading: nothing will keep this file.
-      if (closed) return void deleteFile(att).catch(() => {});
+      if (closed) return void deleteFile(att, fileScope).catch(() => {});
       uploads.push(att);
       discardUpload(receipt);
       receipt = att;
@@ -173,7 +174,7 @@ export function expenseDialog({ expense = null, jobId = null } = {}) {
     title: expense ? 'Edit expense' : 'New expense',
     onClose: () => {
       closed = true;
-      if (!saved) for (const att of uploads) deleteFile(att).catch(() => {});
+      if (!saved) for (const att of uploads) deleteFile(att, fileScope).catch(() => {});
     },
     body: h(
       'div.stack',
@@ -203,7 +204,7 @@ export function expenseDialog({ expense = null, jobId = null } = {}) {
                 toast('Expense deleted', {
                   action: { label: 'Undo', run: () => store.restore('expenses', removed) },
                   // Keep the receipt for as long as Undo is on offer.
-                  onDismiss: () => expense.receipt && !store.get('expenses', expense.id) && deleteFile(expense.receipt).catch(() => {}),
+                  onDismiss: () => expense.receipt && !store.get('expenses', expense.id) && deleteFile(expense.receipt, fileScope).catch(() => {}),
                 });
               },
             },
@@ -230,7 +231,7 @@ export function expenseDialog({ expense = null, jobId = null } = {}) {
               toast('Enter an amount greater than zero', { type: 'error' });
               return;
             }
-            if (expense?.receipt && expense.receipt.path !== receipt?.path) deleteFile(expense.receipt).catch(() => {});
+            if (expense?.receipt && expense.receipt.path !== receipt?.path) deleteFile(expense.receipt, fileScope).catch(() => {});
             saved = true;
             store.put('expenses', {
               ...x,

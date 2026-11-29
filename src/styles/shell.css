@@ -848,3 +848,26 @@
     display: none;
   }
 }
+
+.branch-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.branch-toolbar .select { width: auto; max-width: 100%; }
+.branch-field { display: grid; min-width: 0; gap: 4px; }
+.branch-report-table { overflow-x: auto; }
+.branch-report-table th, .branch-report-table td {
+  padding: 8px;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--border);
+}
+.branch-report-table th { text-align: left; }
+
+@media print {
+  .branch-toolbar { display: none; }
+}
