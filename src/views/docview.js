@@ -26,7 +26,7 @@ export function documentSheet(coll, doc, { forPrint = false } = {}) {
     coll === 'quotes'
       ? [
           ['Quote', `#${doc.number}`],
-          ['Created', formatDate(doc.createdAt)],
+          ['Created', formatDate(app.localDate(doc.createdAt))],
           doc.validUntil ? ['Valid until', formatDate(doc.validUntil)] : null,
         ]
       : [
@@ -121,14 +121,17 @@ export function documentText(coll, doc) {
 export function timeline(entries) {
   const list = entries.filter((e) => e && e.at).sort((a, b) => (b.at || '').localeCompare(a.at || ''));
   if (!list.length) return null;
+  const clock = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: app.branch?.zone });
   return h(
     'ol.timeline',
-    list.map((e) =>
-      h(
+    list.map((e) => {
+      const day = formatDate(app.localDate(e.at));
+      const when = e.at.length > 10 ? `${day}, ${clock.format(new Date(e.at))}` : day;
+      return h(
         'li',
         h(`span.tl-icon${e.tone ? '.' + e.tone : ''}`, icon(e.icon || 'circle-dot', 14)),
-        h('div', h('div.tl-title', e.label), h('div.tl-when', formatDate(e.at) + (e.at.length > 10 ? `, ${new Date(e.at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}` : ''))),
-      ),
-    ),
+        h('div', h('div.tl-title', e.label), h('div.tl-when', when)),
+      );
+    }),
   );
 }

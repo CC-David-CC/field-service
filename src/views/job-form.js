@@ -49,7 +49,8 @@ export function render(ctx) {
     Object.assign(sch, { start: v.date, anytime: !v.start }, v.start ? { startTime: v.start, endTime: v.end || '' } : {});
   }
   let unscheduled = !sch.start;
-  if (unscheduled && ctx.query.schedule) {
+  const scheduleSuggested = unscheduled && Boolean(ctx.query.schedule);
+  if (scheduleSuggested) {
     // Arrived here to schedule this job (after converting a quote or request).
     unscheduled = false;
     sch.start = app.today();
@@ -343,10 +344,12 @@ export function render(ctx) {
         const visits = store.get('jobs', existing.id)?.visits || existing.visits || [];
         // Only a new schedule regenerates visits; otherwise visits moved,
         // added or reassigned one by one stay as they are.
-        if (JSON.stringify(sch) !== initialSchedule) draft.visits = buildVisits(sch.start ? sch : null, draft.assignees, visits, app.today());
+        if ((scheduleSuggested && sch.start) || JSON.stringify(sch) !== initialSchedule) draft.visits = buildVisits(sch.start ? sch : null, draft.assignees, visits, app.today());
         else if (JSON.stringify(draft.assignees) !== initialAssignees) draft.visits = visits.map((v) => (v.completedAt || v.invoiceId ? v : { ...v, assignees: [...draft.assignees] }));
         else draft.visits = visits;
-        rec = store.put('jobs', applyEdits(store.get('jobs', existing.id) || existing, JSON.parse(initial), draft));
+        const before = JSON.parse(initial);
+        if (scheduleSuggested) before.schedule = existing.schedule;
+        rec = store.put('jobs', applyEdits(store.get('jobs', existing.id) || existing, before, draft));
         toast('Job updated');
       } else {
         rec = await createJob(store, draft);
