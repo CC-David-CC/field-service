@@ -246,9 +246,10 @@ async function jobToInvoiceNow(store, jobId, { visitIds = null, today } = {}) {
   const job = store.get('jobs', jobId);
   if (!job) return null;
   if (visitIds) {
-    // Visits billed in the meantime are not billed twice, and with none
-    // left there is nothing to bill (not the whole job instead).
-    visitIds = visitIds.filter((id) => !(job.visits || []).find((v) => v.id === id)?.invoiceId);
+    const requested = new Set(visitIds);
+    visitIds = (job.visits || [])
+      .filter((visit) => requested.has(visit.id) && visit.completedAt && !visit.invoiceId)
+      .map(({ id }) => id);
     if (!visitIds.length) return null;
   }
   let items = cloneItems(job.items);
@@ -462,6 +463,9 @@ export function clientLifetimeValue(store, clientId) {
 
 export function recordPayment(store, { invoiceId, clientId, amount, method = 'cash', date, reference = '', notes = '' }) {
   const inv = invoiceId ? store.get('invoices', invoiceId) : null;
+  if (invoiceId && (!inv || (clientId && clientId !== inv.clientId))) {
+    throw new Error('Choose an invoice belonging to the payment’s client.');
+  }
   return store.put('payments', {
     invoiceId: invoiceId || null,
     clientId: clientId || inv?.clientId || null,

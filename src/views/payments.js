@@ -216,6 +216,10 @@ export async function recordPaymentDialog({ invoiceId = null, clientId = null, p
         toast('Enter an amount greater than zero', { type: 'error' });
         return false;
       }
+      if (iid && store.get('invoices', iid)?.clientId !== cid) {
+        toast('Choose an invoice belonging to the payment’s client.', { type: 'error' });
+        return false;
+      }
       const data = { invoiceId: iid || null, clientId: cid, amount: cents, method: String(fd.get('method')), date: String(fd.get('date')), reference: String(fd.get('reference') || ''), notes: String(fd.get('notes') || '') };
       if (payment) store.put('payments', { ...payment, ...data });
       else recordPayment(store, data);

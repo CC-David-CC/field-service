@@ -7,7 +7,7 @@ import '../src/styles/print.css';
 import {app} from '../src/app.js';
 import {createStore,COLLECTIONS} from '../src/core/store.js';
 import {createMemoryBackend} from '../src/core/backend.js';
-import {validateBackup} from '../src/core/backup.js';
+import {validateProjectBackup} from '../src/core/project.js';
 import {setMoneyDefaults} from '../src/core/money.js';
 import {buildShell} from '../src/ui/shell.js';
 import {startViews} from '../src/ui/viewhost.js';
@@ -23,18 +23,7 @@ window.mountJsonProject({app:'field-service',version:1,async prepare(doc,identit
   const backup=doc?.backup;
   let files=new Map();
   if (doc) {
-    const problem=validateBackup(backup);
-    if (problem || backup.version!==1) throw Error(problem || 'Invalid Field Service backup version.');
-    for(const key of COLLECTIONS) {
-      const rows=backup.collections[key];
-      if (!Array.isArray(rows) || rows.some(r=>!r.id) || new Set(rows.map(r=>r.id)).size!==rows.length)
-        throw Error('Invalid Field Service collection: '+key);
-    }
-    const clients=new Set(backup.collections.clients.map(c=>c.id));
-    for(const job of backup.collections.jobs) {
-      if(!clients.has(job.clientId) || !Array.isArray(job.visits) || job.visits.some(v=>!v?.id))
-        throw Error('Invalid job client or visit.');
-    }
+    validateProjectBackup(backup);
     files=window.projectAttachments.unpack(attachments(backup.collections),doc.files);
   }
   const store=createStore({backend:createMemoryBackend(backup || {})});

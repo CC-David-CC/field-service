@@ -115,7 +115,11 @@ describe('pipeline', () => {
 
   it('bills individual visits and marks them invoiced', async () => {
     const job = store.put('jobs', { number: 1, clientId: 'c', billing: 'per_visit', items: [{ id: 'x', name: 'Mow', qty: 1, unitPrice: 6500 }], visits: [{ id: 'v1', date: '2026-10-01', completedAt: 'x' }, { id: 'v2', date: '2026-10-08', completedAt: 'x' }, { id: 'v3', date: '2026-10-15' }] });
-    const inv = await jobToInvoice(store, job.id, { visitIds: ['v1', 'v2'], today: '2026-10-12' });
+    const empty = await jobToInvoice(store, job.id, { visitIds: ['missing', 'v3'], today: '2026-10-12' });
+    expect(empty).toBeNull();
+    expect(store.all('invoices')).toHaveLength(0);
+    const inv = await jobToInvoice(store, job.id, { visitIds: ['missing', 'v1', 'v1', 'v2', 'v3'], today: '2026-10-12' });
+    expect(inv.visitIds).toEqual(['v1', 'v2']);
     expect(inv.items).toHaveLength(2);
     expect(store.get('jobs', job.id).visits.filter((v) => v.invoiceId === inv.id).map((v) => v.id)).toEqual(['v1', 'v2']);
     // Asking again bills nothing, rather than the whole job.

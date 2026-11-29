@@ -112,6 +112,12 @@ export function renderDocForm(ctx, config) {
       picker.querySelector('input')?.focus();
       return;
     }
+    if (coll === 'invoices' && existing && store.all('payments').some(
+      (payment) => payment.invoiceId === existing.id && payment.clientId !== draft.clientId,
+    )) {
+      toast('Remove the applied payments before changing this invoice’s client.', { type: 'error' });
+      return;
+    }
     const problem = config.validate?.(draft);
     if (problem) {
       toast(problem, { type: 'error' });
