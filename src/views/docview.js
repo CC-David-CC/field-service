@@ -1,20 +1,16 @@
 /**
  * The client-facing document (quote or invoice) as it appears on screen and
- * on paper, plus print and send helpers.
+ * on paper, plus print and text helpers.
  */
 import { h } from '../ui/dom.js';
 import { icon } from '../ui/icons.js';
 import { app, lookup } from '../app.js';
-import { openDialog } from '../ui/dialog.js';
-import { field, textInput, textarea } from '../ui/components.js';
-import { toast } from '../ui/toast.js';
 import { clientName, formatAddress, primaryEmail, primaryPhone } from '../core/format.js';
 import { formatDate } from '../core/dates.js';
 import { computeTotals } from '../core/totals.js';
 import { amountPaid } from '../core/totals.js';
 import { lineItemsTable, totalsBlock, money } from './common.js';
 import { PAYMENT_TERMS } from '../core/settings.js';
-import { mailerAvailable, sendDocument, parseRecipients, describeResult } from '../mailer.js';
 
 const NOUN = { quotes: 'Quote', invoices: 'Invoice' };
 
@@ -119,116 +115,6 @@ export function documentText(coll, doc) {
   lines.push('', 'Thank you,', s.company.name || '');
   if (s.company.phone) lines.push(s.company.phone);
   return lines.join('\n');
-}
-
-/**
- * Send dialog. With a Puter session the message is emailed through the app's
- * email worker; it can also open in the person's own email app, or be copied.
- * onSent() runs when the document should be marked as sent.
- */
-export function sendDialog(coll, doc, { onSent } = {}) {
-  if (app.env === 'webos') return;
-  const s = app.settings();
-  const client = lookup.client(doc.clientId);
-  const kind = coll === 'quotes' ? 'quote' : 'invoice';
-  const to = textInput({ type: 'email', value: primaryEmail(client), autocomplete: 'email', multiple: true });
-  const subject = textInput({ value: `${NOUN[coll]} #${doc.number} from ${s.company.name || 'us'}` });
-  const body = textarea({ value: documentText(coll, doc), rows: 12 });
-  const canSend = !app.demo && mailerAvailable();
-  const status = h('div', { role: 'status', 'aria-live': 'polite' });
-  const { dialog } = openDialog({
-    title: `Send ${NOUN[coll].toLowerCase()} #${doc.number}`,
-    size: 'wide',
-    body: h(
-      'div.stack',
-      h('div.form-grid', field('To', to, { hint: 'Separate several addresses with commas' }), field('Subject', subject), field('Message', body, { span2: true })),
-      canSend
-        ? h('div.notice', icon('info'), h('span', `Sent from Puter on your behalf${s.company.email ? `, with replies going to ${s.company.email}` : ''}. To attach a PDF, choose Print, then Save as PDF, and send it from your email app.`))
-        : h('div.notice', icon('info'), h('span', app.demo ? 'Emailing is turned off in the demo. You can still open the message in your email app.' : 'This opens your email app with the message ready to send.')),
-      status,
-    ),
-    footer: ({ close }) => {
-      const record = (addresses) => {
-        app.store.patch(coll, doc.id, (d) => ((d.emails = [...(d.emails || []), { to: addresses, at: new Date().toISOString() }].slice(-20)), d));
-        onSent?.();
-      };
-      const sendBtn = canSend
-        ? h(
-            'button.btn.primary',
-            {
-              type: 'button',
-              onClick: async () => {
-                const parsed = parseRecipients(to.value);
-                if (parsed.error) {
-                  to.setAttribute('aria-invalid', 'true');
-                  to.focus();
-                  status.replaceChildren(h('p.error-text', parsed.error));
-                  return;
-                }
-                sendBtn.disabled = true;
-                sendBtn.replaceChildren(icon('loader', 16, 'spin'), 'Sending');
-                try {
-                  const out = await sendDocument({ kind, doc, settings: s, to: parsed.list, subject: subject.value, body: body.value });
-                  const res = describeResult(out);
-                  if (res.ok) {
-                    // Only the addresses that got it: the rest were skipped or failed.
-                    record(res.delivered.length ? res.delivered : parsed.list);
-                    close();
-                    toast(res.message, res.partial ? { type: 'info', duration: 9000 } : {});
-                  } else status.replaceChildren(h('div.notice.danger', icon('alert'), h('span', res.message)));
-                } catch (err) {
-                  status.replaceChildren(h('div.notice.danger', icon('alert'), h('span', err.message)));
-                } finally {
-                  sendBtn.disabled = false;
-                  sendBtn.replaceChildren(icon('send', 16), 'Send email');
-                }
-              },
-            },
-            icon('send', 16),
-            'Send email',
-          )
-        : null;
-      return [
-        h(
-          'button.btn',
-          {
-            type: 'button',
-            // The visible label is hidden on phones; keep the button named.
-            'aria-label': 'Copy',
-            onClick: async () => {
-              try {
-                await navigator.clipboard.writeText(`${subject.value}\n\n${body.value}`);
-                toast('Copied to clipboard');
-              } catch {
-                toast('Copy failed. Select the text and copy it manually.', { type: 'error' });
-              }
-            },
-          },
-          icon('copy', 16),
-          h('span.hide-mobile', 'Copy'),
-        ),
-        h('button.btn', { type: 'button', 'aria-label': 'Print or PDF', onClick: () => printDocument(coll, app.store.get(coll, doc.id) || doc) }, icon('printer', 16), h('span.hide-mobile', 'Print or PDF')),
-        h('div.spacer'),
-        h('button.btn.ghost.hide-mobile', { type: 'button', onClick: () => (onSent?.(), close()) }, 'Mark as sent'),
-        h(
-          `button.btn${canSend ? '' : '.primary'}`,
-          {
-            type: 'button',
-            onClick: () => {
-              const href = `mailto:${encodeURIComponent(to.value.replace(/\s+/g, ''))}?subject=${encodeURIComponent(subject.value)}&body=${encodeURIComponent(body.value)}`;
-              window.location.href = href;
-              record(to.value.split(/[,;\s]+/).filter(Boolean));
-              close();
-            },
-          },
-          icon('mail', 16),
-          'Open in email app',
-        ),
-        sendBtn,
-      ];
-    },
-  });
-  dialog.classList.add('send-dialog');
 }
 
 /** Timeline entries from a record's timestamps. */

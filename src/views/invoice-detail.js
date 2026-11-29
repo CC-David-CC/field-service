@@ -14,7 +14,7 @@ import { formatDate, diffDays } from '../core/dates.js';
 import { duplicateDoc } from '../core/workflow.js';
 import { PAYMENT_METHODS } from '../core/settings.js';
 import { clientCard, notesCard, money } from './common.js';
-import { documentSheet, printDocument, sendDialog, timeline } from './docview.js';
+import { documentSheet, printDocument, timeline } from './docview.js';
 import { recordPaymentDialog } from './payments.js';
 
 export function render(ctx) {
@@ -36,7 +36,7 @@ export function render(ctx) {
     const markSent = () => store.patch('invoices', inv.id, { sentAt: inv.sentAt || new Date().toISOString() });
 
     let primary;
-    if (status === 'draft') primary = app.env === 'webos' ? null : h('button.btn.primary', { type: 'button', onClick: () => sendDialog('invoices', inv, { onSent: () => (markSent(), toast('Invoice marked as sent')) }) }, icon('send', 16), 'Send invoice');
+    if (status === 'draft') primary = null;
     else if (balance > 0 && status !== 'bad_debt') primary = h('button.btn.primary', { type: 'button', onClick: () => recordPaymentDialog({ invoiceId: inv.id }) }, icon('wallet', 16), 'Collect payment');
     else primary = h('button.btn', { type: 'button', onClick: () => printDocument('invoices', inv) }, icon('printer', 16), 'Print');
 
@@ -45,7 +45,7 @@ export function render(ctx) {
         btn,
         [
           { label: 'Print or save as PDF', icon: 'printer', run: () => printDocument('invoices', inv) },
-          app.env === 'webos' ? null : status !== 'draft' ? { label: status === 'past_due' ? 'Send reminder' : 'Send again', icon: 'send', run: () => sendDialog('invoices', inv, { onSent: markSent }) } : { label: 'Mark as sent', icon: 'send', run: () => (markSent(), toast('Invoice marked as sent')) },
+          status === 'draft' ? { label: 'Mark as sent', icon: 'check', run: () => (markSent(), toast('Invoice marked as sent')) } : null,
           balance > 0 ? { label: 'Record payment', icon: 'wallet', run: () => recordPaymentDialog({ invoiceId: inv.id }) } : null,
           { separator: true },
           // A written-off invoice stays bad debt as a draft: remove that first.

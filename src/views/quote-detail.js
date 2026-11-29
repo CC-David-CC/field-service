@@ -12,7 +12,7 @@ import { quoteStatus } from '../core/status.js';
 import { computeTotals } from '../core/totals.js';
 import { quoteToJob, duplicateDoc, removeDoc } from '../core/workflow.js';
 import { clientCard, notesCard, money } from './common.js';
-import { documentSheet, printDocument, sendDialog, timeline } from './docview.js';
+import { documentSheet, printDocument, timeline } from './docview.js';
 import { attachmentsCard } from './attachments.js';
 import { deleteAttachments } from '../files.js';
 
@@ -29,7 +29,6 @@ export function render(ctx) {
     const job = q.jobId ? store.get('jobs', q.jobId) : null;
 
     // Sending again after changes were requested puts the quote back with the client.
-    const markSent = () => store.patch('quotes', q.id, { status: !q.status || q.status === 'draft' || q.status === 'changes_requested' ? 'awaiting_response' : q.status, sentAt: q.sentAt || new Date().toISOString() });
     const approve = () => {
       store.patch('quotes', q.id, { status: 'approved', approvedAt: new Date().toISOString() });
       toast('Quote approved', { action: { label: 'Convert to job', run: convert } });
@@ -44,7 +43,7 @@ export function render(ctx) {
     };
 
     let primary;
-    if (status === 'draft') primary = app.env === 'webos' ? null : h('button.btn.primary', { type: 'button', onClick: () => sendDialog('quotes', q, { onSent: () => (markSent(), toast('Quote marked as sent')) }) }, icon('send', 16), 'Send quote');
+    if (status === 'draft') primary = null;
     else if (status === 'awaiting_response' || status === 'changes_requested') primary = h('button.btn.primary', { type: 'button', onClick: approve }, icon('check', 16), 'Mark approved');
     else if (status === 'approved') primary = h('button.btn.primary', { type: 'button', onClick: convert }, icon('hammer', 16), 'Convert to job');
     else if (job) primary = h('a.btn.primary', { href: `#/jobs/${job.id}` }, icon('hammer', 16), `View job #${job.number}`);
@@ -54,7 +53,6 @@ export function render(ctx) {
         btn,
         [
           { label: 'Print or save as PDF', icon: 'printer', run: () => printDocument('quotes', q) },
-          app.env === 'webos' ? null : status !== 'draft' ? { label: 'Send again', icon: 'send', run: () => sendDialog('quotes', q, { onSent: markSent }) } : null,
           { separator: true },
           { heading: 'Status' },
           // Once a job is made from it (archived or not) the quote stays approved.

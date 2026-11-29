@@ -171,18 +171,12 @@ describe('quote and invoice screens', () => {
     }
   });
 
-  it('names every button in the send dialog, including those whose label hides on phones', async () => {
-    const q = app.store.all('quotes').find((x) => x.status === 'draft');
-    await go(`#/quotes/${q.id}`);
-    [...main.querySelectorAll('button')].find((b) => b.textContent.includes('Send quote')).click();
-    const dlg = document.querySelector('dialog[open]');
-    // Styled to wrap its actions on phones (see views.css).
-    expect(dlg.classList.contains('send-dialog')).toBe(true);
-    for (const b of dlg.querySelectorAll('.dialog-foot button')) {
-      const visible = [...b.childNodes].filter((n) => !(n.classList?.contains('hide-mobile'))).map((n) => n.textContent).join('').trim();
-      expect(b.getAttribute('aria-label') || visible, b.outerHTML.slice(0, 80)).not.toBe('');
-    }
-    dlg.querySelector('.dialog-head button').click();
+  it('offers local quote print without email actions', async () => {
+    const quote = app.store.all('quotes').find(x => x.status === 'draft');
+    await go(`#/quotes/${quote.id}`);
+    const actions = await menuLabels();
+    expect(actions.some(item => item.label === 'Print or save as PDF')).toBe(true);
+    expect(actions.some(item => /^Send/i.test(item.label.replace(/^\s+/, '')))).toBe(false);
   });
 });
 

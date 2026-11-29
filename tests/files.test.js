@@ -1,26 +1,14 @@
-import { describe, it, expect } from 'vitest';
-import { fileUrl } from '../src/files.js';
+import { it, expect } from 'vitest';
+import { fileUrl, projectFile, replaceProjectFiles } from '../src/files.js';
 
-describe('attachments', () => {
-  it('downloads a file once when it is asked for again while still downloading', async () => {
-    let reads = 0;
-    globalThis.puter = {
-      fs: {
-        read: async () => {
-          reads++;
-          await new Promise((r) => setTimeout(r, 10));
-          return new Blob(['photo'], { type: 'image/jpeg' });
-        },
-      },
-    };
-    try {
-      const att = { path: 'files/jobs/abc-photo.jpg', type: 'image/jpeg' };
-      const [a, b] = await Promise.all([fileUrl(att), fileUrl(att)]);
-      expect(a).toBe(b);
-      expect(await fileUrl(att)).toBe(a);
-      expect(reads).toBe(1);
-    } finally {
-      delete globalThis.puter;
-    }
-  });
+it('reuses an attachment URL only within its open project', async () => {
+  const path = 'files/jobs/fixture-photo.jpg';
+  const photo = new Blob(['synthetic attachment'], {type:'image/jpeg'});
+  replaceProjectFiles(new Map([[path, photo]]));
+  const att = {path,type:photo.type};
+  expect(await projectFile(path).text()).toBe('synthetic attachment');
+  const [one, two] = await Promise.all([fileUrl(att), fileUrl(att)]);
+  expect(one).toBe(two);
+  replaceProjectFiles(new Map());
+  await expect(fileUrl(att)).rejects.toThrow('this project');
 });

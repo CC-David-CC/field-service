@@ -7,15 +7,13 @@ import { icon } from './icons.js';
 import { openMenu, openPopover } from './menu.js';
 import { openDialog } from './dialog.js';
 import { navigate, onRoute, currentRoute } from './router.js';
-import { segmented, avatar } from './components.js';
-import { getThemeMode, setThemeMode } from './theme.js';
+import { avatar } from './components.js';
 import { app } from '../app.js';
 import { openSearch } from './search.js';
 import { createActions } from '../views/create.js';
-import { canSignOut, signOut } from '../platform.js';
 import { jobStatus, invoiceStatus, requestStatus } from '../core/status.js';
 
-const REPO_URL = 'https://github.com/heyputer/everything';
+const REPO_URL = 'https://github.com/CC-David-CC/field-service';
 const RAIL_KEY = 'fieldservice.rail';
 
 export const NAV = [
@@ -47,7 +45,7 @@ function sectionFor(route) {
   return ALL_NAV.find((n) => n.id === first)?.id || (first === 'settings' ? 'settings' : 'home');
 }
 
-export function buildShell({ onSignIn } = {}) {
+export function buildShell() {
   const store = app.store;
   let railMode = 'expanded';
   try {
@@ -115,7 +113,6 @@ export function buildShell({ onSignIn } = {}) {
         { href: REPO_URL, target: '_blank', rel: 'noopener noreferrer', 'aria-label': 'Source code on GitHub (opens in a new tab)', title: 'Source code on GitHub' },
         icon('github', 18),
       ),
-      h('span.powered.grow', 'Powered by ', h('a', { href: 'https://developer.puter.com', target: '_blank', rel: 'noopener noreferrer' }, 'Puter')),
       railToggle,
     ),
   );
@@ -147,19 +144,7 @@ export function buildShell({ onSignIn } = {}) {
     accountBtn,
   );
 
-  accountBtn.addEventListener('click', () => app.env === 'webos' ? navigate('/settings/appearance') : openAccountMenu(accountBtn, onSignIn));
-
-  // ---- Demo banner ----------------------------------------------------------
-
-  const banner = app.demo
-    ? h(
-        'section.demo-banner',
-        { 'aria-label': 'Demo mode' },
-        icon('info', 16),
-        h('span.grow', h('span.long', 'You are exploring a demo business. Changes stay in this tab and disappear when you leave.'), h('span.short', 'Demo business. Changes are not saved.')),
-        h('button.btn.sm.primary', { type: 'button', onClick: () => onSignIn?.() }, h('span.long', 'Sign in to start your own'), h('span.short', 'Sign in')),
-      )
-    : null;
+  accountBtn.addEventListener('click', () => navigate('/settings/appearance'));
 
   // ---- Mobile tab bar -------------------------------------------------------
 
@@ -180,7 +165,7 @@ export function buildShell({ onSignIn } = {}) {
     { dataset: { rail: railMode } },
     h('a.skip-link', { href: '#main', onClick: (e) => (e.preventDefault(), main.focus()) }, 'Skip to content'),
     rail,
-    h('div.main-col', topbar, banner, main),
+    h('div.main-col', topbar, main),
     tabbar,
   );
 
@@ -308,117 +293,6 @@ export function buildShell({ onSignIn } = {}) {
 export function openCreateMenu(anchor) {
   const items = createActions().map((a) => ({ label: a.label, icon: a.icon, run: a.run, hint: a.hint }));
   openMenu(anchor, [{ heading: 'Create new' }, ...items], { label: 'Create new' });
-}
-
-function openAccountMenu(anchor, onSignIn) {
-  // A small dialog rather than a role=menu: it mixes a theme control with
-  // links, which a menu may not contain.
-  openPopover(
-    anchor,
-    ({ close }) => {
-      const link = (label, ic, attrs) => h(attrs.href ? 'a.menu-item' : 'button.menu-item', { type: attrs.href ? null : 'button', ...attrs }, icon(ic, 16), h('span.grow', label));
-      const items = [
-        link('Settings', 'settings', { href: '#/settings', onClick: () => close() }),
-        link('Keyboard shortcuts', 'keyboard', { onClick: () => (close(), showShortcuts()) }),
-        link('Source code on GitHub', 'github', { href: REPO_URL, target: '_blank', rel: 'noopener noreferrer', onClick: () => close() }),
-      ];
-      let footer = null;
-      if (app.demo) footer = link('Sign in with Puter', 'log-in', { onClick: () => (close(), onSignIn?.()) });
-      else if (canSignOut())
-        footer = link('Sign out', 'log-out', {
-          onClick: async () => {
-            close();
-            if (app.store.pendingCount()) {
-              const { confirmDialog } = await import('./dialog.js');
-              const ok = await confirmDialog({
-                title: 'Sign out with unsaved changes?',
-                message: 'Some changes have not reached the cloud yet. Signing out now discards them.',
-                confirmLabel: 'Sign out anyway',
-                danger: true,
-              });
-              if (!ok) return;
-            }
-            // A shared crew tablet must not keep the business's clients and
-            // invoices around for the next person.
-            const uuid = app.user?.uuid;
-            try {
-              await app.store.close();
-              await Promise.all([import('../core/cache.js').then((c) => c.clearUserCaches(uuid)), import('../platform.js').then((p) => p.clearProfilePicture())]);
-              localStorage.removeItem(`fieldservice.workspaces:${uuid}`);
-            } catch {}
-            signOut();
-            location.hash = '';
-            location.reload();
-          },
-        });
-      return h(
-        'div.account-pop',
-        h(
-          'div.row',
-          { style: { padding: '10px 10px 12px' } },
-          avatar(app.user?.username || 'Guest', { color: '#55606e', img: app.avatarUrl, size: 'lg' }),
-          h(
-            'div.grow',
-            h('div', { style: { fontWeight: '700' } }, app.demo ? 'Demo mode' : app.user?.username || ''),
-            h('div.subtle', { style: { fontSize: '12px' } }, app.demo ? 'Nothing is saved' : 'Signed in with Puter'),
-          ),
-        ),
-        h('div.menu-sep'),
-        h(
-          'div',
-          { style: { padding: '6px 10px 10px' } },
-          h('div.menu-label#theme-label', { style: { padding: '0 0 8px' } }, 'Appearance'),
-          segmented({
-            label: 'Theme',
-            value: getThemeMode(),
-            items: [
-              { value: 'system', label: 'System', icon: 'monitor' },
-              { value: 'light', label: 'Light', icon: 'sun' },
-              { value: 'dark', label: 'Dark', icon: 'moon' },
-            ],
-            onChange: (v) => setThemeMode(v),
-          }),
-        ),
-        businessSwitcher(close),
-        h('div.menu-sep'),
-        h('nav', { 'aria-label': 'Account' }, items),
-        footer ? [h('div.menu-sep'), footer] : null,
-      );
-    },
-    { align: 'end', label: 'Account and appearance', role: 'dialog' },
-  );
-}
-
-/** Lists the person's own business and those they joined, when there is a choice. */
-function businessSwitcher(close) {
-  const ws = app.workspaces;
-  if (app.demo || !ws || !ws.joined?.length) return null;
-  const current = app.team && app.team.role !== 'owner' ? app.team.url : 'own';
-  const options = [{ id: 'own', label: 'My business', sub: app.team?.role === 'owner' || current === 'own' ? app.store.state.settings.company.name || '' : '' }, ...ws.joined.map((j) => ({ id: j.url, label: j.business || 'Team business', sub: j.role === 'admin' ? 'Admin' : 'Team member' }))];
-  return [
-    h('div.menu-sep'),
-    h('div.menu-label', 'Business'),
-    h(
-      'div',
-      { role: 'group', 'aria-label': 'Switch business' },
-      options.map((o) =>
-        h(
-          'button.menu-item',
-          {
-            type: 'button',
-            'aria-current': o.id === current ? 'true' : null,
-            onClick: () => {
-              close();
-              if (o.id !== current) import('../team.js').then((m) => m.switchWorkspace(o.id));
-            },
-          },
-          icon(o.id === 'own' ? 'home' : 'building', 16),
-          h('span.grow', o.label, o.sub ? h('span.menu-desc', o.sub) : null),
-          o.id === current ? icon('check', 16) : null,
-        ),
-      ),
-    ),
-  ];
 }
 
 function openMoreSheet() {
