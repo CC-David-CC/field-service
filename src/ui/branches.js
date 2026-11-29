@@ -103,7 +103,7 @@ function openBranchReport(report) {
   from.addEventListener('change', render);
   to.addEventListener('change', render);
   exportButton.addEventListener('click', () => downloadText(
-    `legal-branches-${from.value}_${to.value}.csv`,
+    `field-service-branches-${from.value}_${to.value}.csv`,
     toCSV([['From', 'Until', ...columns],
       ...rows.map((row) => [from.value, to.value, ...values(row, (amount) => (amount / 100).toFixed(2))])]),
   ));
