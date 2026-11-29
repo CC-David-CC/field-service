@@ -1,0 +1,8 @@
+{
+  "id": "field-service",
+  "name": "Field Service",
+  "entry": "index.mjs",
+  "extension": ".fieldservice",
+  "schema": "field-service/1",
+  "scopedStorage": true
+}

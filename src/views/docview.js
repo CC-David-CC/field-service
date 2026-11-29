@@ -127,6 +127,7 @@ export function documentText(coll, doc) {
  * onSent() runs when the document should be marked as sent.
  */
 export function sendDialog(coll, doc, { onSent } = {}) {
+  if (app.env === 'webos') return;
   const s = app.settings();
   const client = lookup.client(doc.clientId);
   const kind = coll === 'quotes' ? 'quote' : 'invoice';

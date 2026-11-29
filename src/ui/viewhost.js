@@ -64,6 +64,7 @@ export function defineRoutes() {
 
 const fieldKey = (el) => el.getAttribute('aria-label') || el.name || el.placeholder || '';
 
+let routesDefined = false;
 export function startViews(main) {
   let active = null; // { dispose, dirty, lives }
   let token = 0;
@@ -81,7 +82,7 @@ export function startViews(main) {
       if (l.colls === 'all' || l.colls.some((c) => changed.has(c))) l.draw();
     }
   });
-  app.store.subscribe((changed) => {
+  const unsubscribe = app.store.subscribe((changed) => {
     for (const c of changed) changedColls.add(c);
     flushLive();
   });
@@ -206,17 +207,18 @@ export function startViews(main) {
     }
   }
 
+  const controller = new AbortController();
   window.addEventListener('beforeunload', (e) => {
     if (active?.dirty?.() || app.store.pendingCount()) {
       e.preventDefault();
       e.returnValue = '';
     }
-  });
+  },{signal:controller.signal});
 
-  defineRoutes();
-  onRoute(show);
+  if (!routesDefined) {defineRoutes();routesDefined=true;}
+  const unroute=onRoute(show);
   startRouter();
-  return { current: currentRoute };
+  return {current:currentRoute,dispose(){token++;active?.dispose?.();active=null;controller.abort();unsubscribe();unroute();}};
 }
 
 function notFound() {

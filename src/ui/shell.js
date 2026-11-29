@@ -136,7 +136,7 @@ export function buildShell({ onSignIn } = {}) {
       h('span.kbd', '/'),
     ),
     h('div.spacer'),
-    syncEl,
+    app.env === 'webos' ? null : syncEl,
     h('button.icon-btn.show-mobile', { type: 'button', 'aria-label': 'Create', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onClick: (e) => openCreateMenu(e.currentTarget) }, icon('plus', 20)),
     h(
       'button.icon-btn.desktop-only',
@@ -147,7 +147,7 @@ export function buildShell({ onSignIn } = {}) {
     accountBtn,
   );
 
-  accountBtn.addEventListener('click', () => openAccountMenu(accountBtn, onSignIn));
+  accountBtn.addEventListener('click', () => app.env === 'webos' ? navigate('/settings/appearance') : openAccountMenu(accountBtn, onSignIn));
 
   // ---- Demo banner ----------------------------------------------------------
 
@@ -278,28 +278,29 @@ export function buildShell({ onSignIn } = {}) {
     accountBtn.replaceChildren(avatar(name, { color: '#55606e', img: app.avatarUrl }));
   }
 
-  onRoute(updateActive);
+  const unroute = onRoute(updateActive);
   updateActive(currentRoute());
   updateBrand();
   updateBadges();
   updateSync();
   updateAccount();
-  store.subscribe((changed) => {
+  const unsubscribe = store.subscribe((changed) => {
     if (changed.has('settings')) updateBrand();
     // Any change can start a save, so the indicator always takes a look.
     if (changed.size) updateSync();
     if (changed.has('requests') || changed.has('jobs') || changed.has('invoices') || changed.has('payments')) updateBadges();
   });
   // Re-derive date-based badges when the day rolls over.
-  setInterval(updateBadges, 5 * 60 * 1000);
+  const interval = setInterval(updateBadges, 5 * 60 * 1000);
 
-  installShortcuts({ toggleRail: () => setRail(railMode === 'expanded' ? 'collapsed' : 'expanded'), createBtn });
+  const controller = new AbortController();
+  installShortcuts({ signal: controller.signal, toggleRail: () => setRail(railMode === 'expanded' ? 'collapsed' : 'expanded'), createBtn });
   // A field flagged as invalid stops being flagged once it is edited.
   const clearInvalid = (e) => e.target?.getAttribute?.('aria-invalid') === 'true' && e.target.removeAttribute('aria-invalid');
-  document.addEventListener('input', clearInvalid, true);
-  document.addEventListener('change', clearInvalid, true);
+  document.addEventListener('input', clearInvalid, {capture:true,signal:controller.signal});
+  document.addEventListener('change', clearInvalid, {capture:true,signal:controller.signal});
 
-  return { root, main, updateAccount };
+  return {root,main,updateAccount,dispose(){controller.abort();unroute();unsubscribe();clearInterval(interval);}};
 }
 
 // ---- Menus ----------------------------------------------------------------
@@ -481,7 +482,7 @@ export function showShortcuts() {
   });
 }
 
-function installShortcuts({ toggleRail, createBtn }) {
+function installShortcuts({ toggleRail, createBtn, signal }) {
   let gPending = false;
   let gTimer;
   document.addEventListener('keydown', (e) => {
@@ -523,7 +524,7 @@ function installShortcuts({ toggleRail, createBtn }) {
       gPending = true;
       gTimer = setTimeout(() => (gPending = false), 1200);
     }
-  });
+  },{signal});
 }
 
 export { openPopover };

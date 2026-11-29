@@ -44,7 +44,7 @@ export function render(ctx) {
     };
 
     let primary;
-    if (status === 'draft') primary = h('button.btn.primary', { type: 'button', onClick: () => sendDialog('quotes', q, { onSent: () => (markSent(), toast('Quote marked as sent')) }) }, icon('send', 16), 'Send quote');
+    if (status === 'draft') primary = app.env === 'webos' ? null : h('button.btn.primary', { type: 'button', onClick: () => sendDialog('quotes', q, { onSent: () => (markSent(), toast('Quote marked as sent')) }) }, icon('send', 16), 'Send quote');
     else if (status === 'awaiting_response' || status === 'changes_requested') primary = h('button.btn.primary', { type: 'button', onClick: approve }, icon('check', 16), 'Mark approved');
     else if (status === 'approved') primary = h('button.btn.primary', { type: 'button', onClick: convert }, icon('hammer', 16), 'Convert to job');
     else if (job) primary = h('a.btn.primary', { href: `#/jobs/${job.id}` }, icon('hammer', 16), `View job #${job.number}`);
@@ -54,7 +54,7 @@ export function render(ctx) {
         btn,
         [
           { label: 'Print or save as PDF', icon: 'printer', run: () => printDocument('quotes', q) },
-          status !== 'draft' ? { label: 'Send again', icon: 'send', run: () => sendDialog('quotes', q, { onSent: markSent }) } : null,
+          app.env === 'webos' ? null : status !== 'draft' ? { label: 'Send again', icon: 'send', run: () => sendDialog('quotes', q, { onSent: markSent }) } : null,
           { separator: true },
           { heading: 'Status' },
           // Once a job is made from it (archived or not) the quote stays approved.

@@ -36,7 +36,7 @@ export function render(ctx) {
     const markSent = () => store.patch('invoices', inv.id, { sentAt: inv.sentAt || new Date().toISOString() });
 
     let primary;
-    if (status === 'draft') primary = h('button.btn.primary', { type: 'button', onClick: () => sendDialog('invoices', inv, { onSent: () => (markSent(), toast('Invoice marked as sent')) }) }, icon('send', 16), 'Send invoice');
+    if (status === 'draft') primary = app.env === 'webos' ? null : h('button.btn.primary', { type: 'button', onClick: () => sendDialog('invoices', inv, { onSent: () => (markSent(), toast('Invoice marked as sent')) }) }, icon('send', 16), 'Send invoice');
     else if (balance > 0 && status !== 'bad_debt') primary = h('button.btn.primary', { type: 'button', onClick: () => recordPaymentDialog({ invoiceId: inv.id }) }, icon('wallet', 16), 'Collect payment');
     else primary = h('button.btn', { type: 'button', onClick: () => printDocument('invoices', inv) }, icon('printer', 16), 'Print');
 
@@ -45,7 +45,7 @@ export function render(ctx) {
         btn,
         [
           { label: 'Print or save as PDF', icon: 'printer', run: () => printDocument('invoices', inv) },
-          status !== 'draft' ? { label: status === 'past_due' ? 'Send reminder' : 'Send again', icon: 'send', run: () => sendDialog('invoices', inv, { onSent: markSent }) } : { label: 'Mark as sent', icon: 'send', run: () => (markSent(), toast('Invoice marked as sent')) },
+          app.env === 'webos' ? null : status !== 'draft' ? { label: status === 'past_due' ? 'Send reminder' : 'Send again', icon: 'send', run: () => sendDialog('invoices', inv, { onSent: markSent }) } : { label: 'Mark as sent', icon: 'send', run: () => (markSent(), toast('Invoice marked as sent')) },
           balance > 0 ? { label: 'Record payment', icon: 'wallet', run: () => recordPaymentDialog({ invoiceId: inv.id }) } : null,
           { separator: true },
           // A written-off invoice stays bad debt as a draft: remove that first.

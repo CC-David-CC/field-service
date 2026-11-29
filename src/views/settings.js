@@ -67,7 +67,8 @@ function trackForm(form) {
 
 export function render(ctx) {
   unsaved = null;
-  const section = SECTIONS.some((s) => s.id === ctx.params.section) ? ctx.params.section : 'business';
+  const sections = app.env === "webos" ? SECTIONS.filter(s=>s.id!=="data") : SECTIONS;
+  const section = sections.some((s) => s.id === ctx.params.section) ? ctx.params.section : 'business';
   const meta = SECTIONS.find((s) => s.id === section);
   // Forms are not live (a sync must never wipe what someone is typing).
   const WATCH = { products: ['products', 'settings'], team: ['team'], taxes: ['settings'], data: [...COLLECTIONS, 'settings'] };
@@ -75,7 +76,7 @@ export function render(ctx) {
   const nav = h(
     'nav.settings-nav',
     { 'aria-label': 'Settings sections' },
-    SECTIONS.map((s) => h('a', { href: `#/settings/${s.id}`, 'aria-current': s.id === section ? 'page' : null }, icon(s.icon, 17), s.label)),
+    sections.map((s) => h('a', { href: `#/settings/${s.id}`, 'aria-current': s.id === section ? 'page' : null }, icon(s.icon, 17), s.label)),
   );
   requestAnimationFrame(() => nav.querySelector('[aria-current]')?.scrollIntoView({ inline: 'center', block: 'nearest' }));
   return {
@@ -271,7 +272,7 @@ function teamSection() {
       ),
     ),
     h('p.subtle', { style: { fontSize: '13px' } }, 'Team members are the people you schedule and track time for. To let them sign in and use the app themselves, turn on team sign-in below.'),
-    teamAccessCard(),
+    import.meta.env.PROD ? null : teamAccessCard(),
   );
 }
 
@@ -652,7 +653,7 @@ const RENDER = {
   documents: documentsSection,
   lists: listsSection,
   appearance: appearanceSection,
-  data: dataSection,
+  data: import.meta.env.PROD ? null : dataSection,
   about: aboutSection,
 };
 
