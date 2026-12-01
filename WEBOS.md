@@ -2,7 +2,7 @@
 
 The source is src/field-service at HeyPuter/everything revision 4942b165249ac1bec4109063cee242824877309e. The root MIT license, original dependency lock and bundled dependency notices accompany the project. Run npm ci, npm test -- --maxWorkers=2 --testTimeout=30000 and npm run build.
 
-The .fieldservice file contains a versioned upstream backup, job visits, client associations and embedded job documents and receipts. webos/index.mjs mounts the Desktop document host. webos/editor.js uses its mountJsonProject and projectAttachments interfaces and the native offline store. Files enforces ownership and accepted revisions. Scheduling, local crew records and manual invoice/payment recording remain independent Field Service workflows. Live email, remote teams and payment processing are separate service candidates. Shifts, Invoicing and Expenses have overlapping workflows.
+The .fieldservice file contains a versioned upstream backup, job visits, client associations and embedded job documents and receipts. webos/index.mjs mounts the Desktop document host. webos/editor.js uses its mountJsonProject and projectAttachments interfaces and the native offline store. Files enforces ownership and accepted revisions. The signed-in storage candidate generates portable project files from PostgreSQL and preserves original attachment bytes. Scheduling, local crew records and manual invoice and payment recording remain Field Service workflows. Live email and payment processing are separate service candidates. Shifts, Invoicing and Expenses have overlapping workflows. [Storage and rehearsal](server/README.md)
 
 ## Physical phone replay
 

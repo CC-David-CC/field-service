@@ -3,7 +3,8 @@
  * Clients, client pages, settings and home: behaviour checks rendered
  * against the demo data.
  */
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, vi } from 'vitest';
+import * as projectFiles from '../src/files.js';
 
 beforeAll(() => {
   window.matchMedia ??= (q) => ({ matches: false, media: q, addEventListener() {}, removeEventListener() {} });
@@ -313,8 +314,13 @@ describe('attachments', () => {
     const { app, main, go } = await boot();
     const job = app.store.all('jobs')[1];
     await go(`#/jobs/${job.id}`);
-    const slow = globalThis.createImageBitmap;
-    globalThis.createImageBitmap = () => new Promise((_, reject) => setTimeout(() => reject(new Error('no decoder')), 150));
+    let finish;
+    const pending = new Promise((resolve) => { finish = resolve; });
+    const saveOriginal = projectFiles.saveFile;
+    const slow = vi.spyOn(projectFiles, 'saveFile').mockImplementation(async (...args) => {
+      await pending;
+      return saveOriginal(...args);
+    });
     try {
       const input = main.querySelector('.att-card input[type=file]');
       Object.defineProperty(input, 'files', { value: [new File(['x'], 'photo.png', { type: 'image/png' })], configurable: true });
@@ -325,11 +331,13 @@ describe('attachments', () => {
       await settle(40);
       expect(main.textContent).toMatch(/Ring the bell/);
       expect(main.querySelector('.att-card .card-head').textContent).toMatch(/Uploading 1 file/);
-      await settle(200);
+      finish();
+      await settle();
       expect(main.querySelector('.att-card .card-head').textContent).not.toMatch(/Uploading/);
       expect(app.store.get('jobs', job.id).attachments.at(-1).name).toBe('photo.png');
     } finally {
-      globalThis.createImageBitmap = slow;
+      finish();
+      slow.mockRestore();
     }
   });
 });

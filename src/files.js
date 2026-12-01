@@ -2,45 +2,17 @@
 import { app } from './app.js';
 import { newId } from './core/ids.js';
 
-const MAX_EDGE = 2000;
 const MAX_BYTES = 25 * 1024 * 1024;
-let memory = new Map(); // demo: path -> Blob
+let memory = new Map();
 const urlCache = new Map(); // path -> object URL
 const loading = new Map(); // path -> promise of an object URL
 
-// Types every browser can show. HEIC is converted to JPEG on upload where the
-// browser can decode it, and otherwise kept as a plain file.
 export function isImage(type) {
   return /^image\/(png|jpe?g|webp|gif|avif)$/i.test(type || '');
 }
 
-/** Resize large raster images; returns a Blob (or the original file). */
-export async function shrinkImage(file) {
-  if (!/^image\/(png|jpe?g|webp|heic|heif)$/i.test(file.type) || typeof createImageBitmap !== 'function') return file;
-  const heic = /heic|heif/i.test(file.type);
-  try {
-    const bmp = await createImageBitmap(file);
-    const scale = Math.min(1, MAX_EDGE / Math.max(bmp.width, bmp.height));
-    if (scale === 1 && file.size < 1.5 * 1024 * 1024 && !heic) {
-      bmp.close?.();
-      return file;
-    }
-    const w = Math.round(bmp.width * scale);
-    const h = Math.round(bmp.height * scale);
-    const canvas = typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(w, h) : Object.assign(document.createElement('canvas'), { width: w, height: h });
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(bmp, 0, 0, w, h);
-    bmp.close?.();
-    const type = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
-    const blob = canvas.convertToBlob ? await canvas.convertToBlob({ type, quality: 0.85 }) : await new Promise((r) => canvas.toBlob(r, type, 0.85));
-    return blob && (heic || blob.size < file.size) ? blob : file;
-  } catch {
-    return file;
-  }
-}
-
 function safeName(name) {
-  // No ".." anywhere: the team server refuses any path containing it.
+  // Keep portable attachment paths safe across project imports.
   return String(name || 'file').replace(/[^\w.\- ]+/g, '_').replace(/\.{2,}/g, '.').slice(-80) || 'file';
 }
 
@@ -50,14 +22,12 @@ export function currentProjectFiles() {
 }
 
 export async function saveFile(file, folder = 'files', files = memory) {
-  // Checked after shrinking: a 40 MB phone photo becomes a few hundred KB.
-  const blob = await shrinkImage(file);
-  if (blob.size > MAX_BYTES) throw new Error(`${file.name} is larger than 25 MB.`);
+  if (file.size > MAX_BYTES) throw new Error(`${file.name} is larger than 25 MB.`);
   const id = newId();
   const name = safeName(file.name);
   const path = `${folder}/${id}-${name}`;
-  files.set(path, blob);
-  return { id, name: file.name, type: blob.type || file.type, size: blob.size, path, createdAt: new Date().toISOString() };
+  files.set(path, file);
+  return { id, name: file.name, type: file.type, size: file.size, path, createdAt: new Date().toISOString() };
 }
 
 /** Object URL for viewing an attachment. Cached for the session. */
