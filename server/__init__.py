@@ -1,11 +1,19 @@
 """Signed Field Service commands use existing WebOS businesses and project grants."""
 
+import base64
 import re
 from uuid import UUID
 
 from webos_storage.policy import Denied, exact, parts
 from webos_storage.team_projects import dispatch_project
 
+
+MAX_PROJECT_BYTES = 128 * 1024 * 1024
+PROJECT_FIELDS = {
+    'project-list': ('after',),
+    'project-open': ('project', 'expectedRevision'),
+    'project-save': ('project', 'title', 'expectedRevision', 'data'),
+}
 
 MANAGER_FILE = ('business', 'path', 'revision')
 VISIT_FIELDS = {
@@ -41,6 +49,49 @@ def visit_key(value):
     return value
 
 
+def project_revision(project, value):
+    if not isinstance(value, str) or not value.startswith(project + '.'):
+        raise Denied('Expected the selected project revision')
+    return revision(value)
+
+
+def receipt(row):
+    item, title, revision, digest, size = row[:5]
+    return {'id':str(item), 'title':title, 'acceptedRevision':revision, 'sha256':digest, 'bytes':size}
+
+
+def project_request(store, principal, request):
+    operation = request['operation']
+    exact(request, ('resource', 'operation', *PROJECT_FIELDS[operation]))
+    if operation == 'project-list':
+        after = request['after']
+        with store.tree(principal) as db:
+            rows = db.execute('SELECT * FROM webos_field_service.list_projects(%s)',
+                              (None if after is None else identifier(after),)).fetchall()
+        return {'projects':[receipt(row) for row in rows[:64]], 'next':str(rows[63][0]) if len(rows)>64 else None}
+    project = identifier(request['project'])
+    expected = request['expectedRevision']
+    if expected is not None:
+        project_revision(project, expected)
+    if operation == 'project-open':
+        with store.tree(principal) as db:
+            row = db.execute('SELECT * FROM webos_field_service.open_project(%s,%s)', (project,expected)).fetchone()
+        return {**receipt(row), 'data':base64.b64encode(row[5]).decode('ascii')}
+
+    title, encoded = request['title'], request['data']
+    if not isinstance(title,str) or title != title.strip() or not 1 <= len(title) <= 120:
+        raise Denied('Expected a Field Service project name')
+    if not isinstance(encoded,str) or not 0 < len(encoded) <= 4*((MAX_PROJECT_BYTES+2)//3):
+        raise Denied('Expected a bounded Field Service project')
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        raise Denied('Invalid Field Service project encoding') from None
+    with store.mutation(principal) as db:
+        row = db.execute('SELECT * FROM webos_field_service.save_project(%s,%s,%s,%s)',(project,title,expected,data)).fetchone()
+    return receipt(row)
+
+
 def dispatch(store, principal, request):
     app = request.get('resource')
     operation = request.get('operation')
@@ -49,11 +100,17 @@ def dispatch(store, principal, request):
             raise Denied('This command records one assigned visit')
     elif app != 'field-service' or not isinstance(operation,str):
         raise Denied('Expected a Field Service command')
+    if app == 'field-service' and operation in PROJECT_FIELDS:
+        if principal.kind != 'registered':
+            raise Denied('Sign in for Field Service projects')
+        return project_request(store, principal, request)
     if operation in TEAM_COMMANDS:
         return dispatch_project(store, principal, request, app='field-service')
     if operation not in VISIT_FIELDS:
         raise Denied('Unknown Field Service command')
-    exact(request, ['resource','operation',*VISIT_FIELDS[operation]])
+    catalog = 'project' in request
+    fields = tuple('project' if catalog and field == 'path' else field for field in VISIT_FIELDS[operation])
+    exact(request, ['resource','operation',*fields])
     with store.tree(principal) as db:
         if operation == 'visit-list':
             return {'visits': db.execute('SELECT webos_field_service.my_visits()').fetchone()[0]}
@@ -62,11 +119,18 @@ def dispatch(store, principal, request):
         if operation == 'visit-complete':
             return db.execute('SELECT webos_field_service.complete_visit(%s,%s,%s,%s)',
                 (team,identifier(request['assignment']),identifier(request['requestId']),accepted)).fetchone()[0]
-        binding = (team,list(parts(request['path'])),accepted)
+        target = identifier(request['project']) if catalog else list(parts(request['path']))
+        if catalog:
+            project_revision(target, accepted)
+        binding = (team, target, accepted)
         if operation == 'visit-options':
-            return db.execute('SELECT webos_field_service.visit_options(%s,%s,%s)',binding).fetchone()[0]
+            query = ('SELECT webos_field_service.catalog_visit_options(%s,%s,%s)' if catalog else
+                     'SELECT webos_field_service.visit_options(%s,%s,%s)')
+            return db.execute(query, binding).fetchone()[0]
         if operation == 'visit-revoke':
-            db.execute('SELECT webos_field_service.revoke_visit(%s,%s,%s,%s)',(*binding,identifier(request['assignment'])))
+            query = ('SELECT webos_field_service.catalog_revoke_visit(%s,%s,%s,%s)' if catalog else
+                     'SELECT webos_field_service.revoke_visit(%s,%s,%s,%s)')
+            db.execute(query, (*binding, identifier(request['assignment'])))
             return {'revoked': True}
         branch = request['branch'] if request['branch'] == '@primary' else visit_key(request['branch'])
         worker = request['worker']
@@ -76,6 +140,8 @@ def dispatch(store, principal, request):
         minutes = request['minutes']
         if type(minutes) is not int or not 1 <= minutes <= 1440:
             raise Denied('Expect one to 1440 minutes of access')
-        assignment, = db.execute('SELECT webos_field_service.assign_visit(%s,%s,%s,%s,%s,%s,%s,%s)',
+        query = ('SELECT webos_field_service.catalog_assign_visit(%s,%s,%s,%s,%s,%s,%s,%s)' if catalog else
+                 'SELECT webos_field_service.assign_visit(%s,%s,%s,%s,%s,%s,%s,%s)')
+        assignment, = db.execute(query,
             (*binding,branch,visit_key(request['job']),visit_key(request['visit']),worker,minutes)).fetchone()
         return {'assignment': str(assignment)}

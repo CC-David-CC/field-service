@@ -1,6 +1,6 @@
 # Field Service project storage
 
-My files owns the project name, path, permissions and accepted revision. The server validates a submitted `.fieldservice` document and writes the changed facts in the Files transaction. Open and export reconstruct the document for the accepted revision. The editor keeps its existing portable format and branch order.
+The Field Service app catalog owns job project names and accepted revisions. Existing My files projects also retain their path and permissions. The server validates a submitted `.fieldservice` document and writes the changed facts in the Files transaction. Open and export reconstruct the document for the accepted revision. The editor keeps its existing portable format and branch order.
 
 | Relation | Key and independent facts |
 | --- | --- |
@@ -16,6 +16,6 @@ The codec validates client links, quoted jobs, billed visits and payment-to-invo
 
 The storage rehearsal replays both documents from the independent arborist ZIP through the signed Files runtime role. It compares the rebuilt fields and exact attachments, checks a rescheduled visit retains its ID, and verifies that rejected writes leave the current revision readable. London and Tokyo use the same record and attachment path IDs within independent branches.
 
-The owner assigns a saved visit from **Team visits**. The assigned worker can see the visit schedule and notes for that specific assignment. **Complete visit** records it against the current accepted edition. A service identity with the same explicit membership and scoped grant can submit that command through the signed Files gateway. A stale edition, an expired or removed assignment, and an unrelated business are refused. A matching retry returns the existing receipt. The worker's accepted completion and service date remain in the job history.
+The owner assigns a saved visit from **Team visits** in either the catalog or an existing My files project. Both use the same job identity and scope. The assigned worker can see the visit schedule and notes for that specific assignment. **Complete visit** records it against the current accepted edition. A service identity with the same explicit membership and scoped grant can submit that command through the signed Files gateway. A stale edition, an expired or removed assignment, and an unrelated business are refused. A matching retry returns the existing receipt. The worker's accepted completion and service date remain in the job history.
 
 Job owners can record a disputed charge and an optional attachment on the job. Save the dispute before withdrawing it. The owner records the withdrawal reason in a separate accepted edition. Disputed charges stay outside the issued invoice. Importing a finished file carries its claim history and is recorded as an import.

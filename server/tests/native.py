@@ -11,7 +11,7 @@ from uuid import uuid4
 import psycopg
 
 
-def replay(database, starter, reference):
+def replay(database, starter, reference, *, catalog=False):
     if not database.startswith('webos_qa_field_service'):
         raise ValueError('Use an isolated Field Service database')
     checks=[]
@@ -52,13 +52,31 @@ def replay(database, starter, reference):
         def ref(row):
             return f'{row[0]}.{row[1]}'
 
+        ids={}
+        written=set()
+
+        def item(path):
+            return ids.setdefault(path, uuid4())
+
+        def catalog_row(row):
+            project, _, accepted, digest, size = row[:5]
+            return project, int(accepted.rsplit('.',1)[1]), digest, size
+
         def save(path,document,prior=None):
             body=json.dumps(document,ensure_ascii=False).encode()
+            if catalog:
+                row=catalog_row(sql('SELECT * FROM webos_field_service.save_project(%s,%s,%s,%s)',
+                    (item(path),path,ref(prior) if prior else None,body)).fetchone())
+                written.add(row[0])
+                return row
             return sql('SELECT * FROM webos_files.accept_transfer(%s,%s,%s,%s,%s)',
                        ([path],prior[2] if prior else None,body,sha256(body).hexdigest(),ref(prior) if prior else None)).fetchone()
 
         def opened(path,row):
-            binary,=sql('SELECT webos_files.open_generated(%s,%s,%s)',([path],row[0],row[1])).fetchone()
+            if catalog:
+                binary,=sql('SELECT body FROM webos_field_service.open_project(%s,%s)',(item(path),ref(row))).fetchone()
+            else:
+                binary,=sql('SELECT webos_files.open_generated(%s,%s,%s)',([path],row[0],row[1])).fetchone()
             assert row[2]==sha256(binary).hexdigest() and row[3]==len(binary)
             return json.loads(binary)
 
@@ -125,7 +143,7 @@ def replay(database, starter, reference):
             reject('An ordinary account cannot import a project for the restricted app',
                    '42501',lambda:save('Unenrolled.fieldservice',starter))
         with session(outsider):
-            reject('Knowing a file ID and revision does not grant access','WF409',lambda:opened(path,accepted))
+            reject('Knowing a project ID and revision does not grant access','WF404' if catalog else 'WF409',lambda:opened(path,accepted))
         with session(manager):
             check('A fresh transaction rebuilds the accepted report under its owner',opened(path,accepted)==reference)
 
@@ -149,12 +167,18 @@ def replay(database, starter, reference):
         route_path='Rain reschedule.fieldservice'
 
         def options(row):
+            if catalog:
+                return sql('SELECT webos_field_service.catalog_visit_options(%s,%s,%s)',
+                           (team,item(route_path),ref(row))).fetchone()[0]
             return sql('SELECT webos_field_service.visit_options(%s,%s,%s)',(team,[route_path],ref(row))).fetchone()[0]
 
         def assigned():
             return sql('SELECT webos_field_service.my_visits()').fetchone()[0]
 
         def assign(row,visit,identity):
+            if catalog:
+                return sql("SELECT webos_field_service.catalog_assign_visit(%s,%s,%s,'@primary','tree004',%s,%s,60)",
+                           (team,item(route_path),ref(row),visit,identity[0])).fetchone()[0]
             return sql("SELECT webos_field_service.assign_visit(%s,%s,%s,'@primary','tree004',%s,%s,60)",
                        (team,[route_path],ref(row),visit,identity[0])).fetchone()[0]
 
@@ -178,7 +202,7 @@ def replay(database, starter, reference):
             check('The worker sees only assigned service details',view['assignment']==str(former)
                   and view['date']=='2026-11-05' and set(view)=={'business','businessName','assignment','title',
                   'date','start','end','notes','revision','acceptedRevision'})
-            reject('A visit grant cannot open the owner’s file','WF409',lambda:opened(route_path,route))
+            reject('A visit grant cannot open the owner’s project','WF404' if catalog else 'WF409',lambda:opened(route_path,route))
             reject('A worker cannot assign a coworker','42501',lambda:assign(route,'visit0',robot))
             reject('An assignment from another business is refused','42501',lambda:complete(former,uuid4(),route,other_team))
 
@@ -212,6 +236,8 @@ def replay(database, starter, reference):
             reject('A service identity has no managerial permissions','42501',lambda:options(fresh))
 
         def latest(path):
+            if catalog:
+                return catalog_row(sql('SELECT * FROM webos_field_service.open_project(%s,NULL)',(item(path),)).fetchone())
             return sql('SELECT id,ordinal,digest,size FROM webos_files.file_info(%s)',([path],)).fetchone()
 
         sql("UPDATE webos_field_service.visit_assignment SET assigned_at=clock_timestamp()-interval '2 minutes',"
@@ -224,6 +250,14 @@ def replay(database, starter, reference):
             reject('An expired service assignment cannot complete','42501',lambda:complete(machine,uuid4(),human_done))
         with session(manager):
             timed=assign(human_done,'visit1',robot)
+            if catalog:
+                reject('A stale catalog revision cannot revoke a current assignment','WF409',lambda:sql(
+                       'SELECT webos_field_service.catalog_revoke_visit(%s,%s,%s,%s)',
+                       (team,item(route_path),ref(fresh),timed)))
+                sql('SELECT webos_field_service.catalog_revoke_visit(%s,%s,%s,%s)',(team,item(route_path),ref(human_done),timed))
+                check('Explicit revocation retires only the selected assignment',
+                      next(row['revoked'] for row in options(human_done)['assignments'] if row['id']==str(timed)))
+                timed=assign(human_done,'visit1',robot)
             sql('SELECT webos_teams.set_worker(%s,%s,false)',(team,robot[0]))
             sql('SELECT webos_teams.set_worker(%s,%s,true)',(team,robot[0]))
         with session(robot):
@@ -314,5 +348,11 @@ def replay(database, starter, reference):
         check('Role-scoped changes and copies produce no stored serialized project',sql(
             "SELECT count(*) FROM webos_files.revision WHERE subject=%s AND codec='field-service/1-json-1' AND opaque_digest IS NOT NULL",
             (manager[0],)).fetchone()==(0,))
+        if catalog:
+            check('The catalog and its assigned visits have no My files location',
+                  sql('SELECT count(*) FROM webos_files.location WHERE id=ANY(%s)',(list(ids.values()),)).fetchone()==(0,))
+            with session(manager):
+                rows=sql('SELECT id FROM webos_field_service.list_projects(NULL)').fetchall()
+                check('The manager catalog lists exactly its own saved project IDs',{row[0] for row in rows}==written)
         db.rollback()
-    return {'count':len(checks),'checks':checks}
+    return {'catalog':catalog,'count':len(checks),'checks':checks}

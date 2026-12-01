@@ -102,8 +102,9 @@ export function installWorkVisits(studio, context, signal) {
 
     function binding() {
       const file = studio.inspect();
-      if (!managedBusiness || file.dirty || !file.path || !file.acceptedRevision) return null;
-      return {business:managedBusiness, path:file.path, revision:file.acceptedRevision};
+      if (!managedBusiness || file.dirty || !(file.path || file.project) || !file.acceptedRevision) return null;
+      const selector = file.project ? {project:file.project} : {path:file.path};
+      return {business:managedBusiness, ...selector, revision:file.acceptedRevision};
     }
 
     async function showAssignments() {

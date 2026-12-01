@@ -1,0 +1,284 @@
+BEGIN;
+
+CREATE FUNCTION webos_field_service.list_projects(after_id uuid)
+RETURNS TABLE(id uuid,title text,revision text,digest text,size bigint)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT * FROM webos_files.list_app_projects('field-service/1-json-1',after_id);
+$$;
+
+CREATE FUNCTION webos_field_service.open_project(project_id uuid,expected text)
+RETURNS TABLE(id uuid,title text,revision text,digest text,size bigint,body bytea)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT * FROM webos_files.open_app_project('field-service/1-json-1',project_id,expected);
+$$;
+
+CREATE FUNCTION webos_field_service.save_project(project_id uuid,project_title text,expected text,body bytea)
+RETURNS TABLE(id uuid,title text,revision text,digest text,size bigint)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE saved record;
+BEGIN
+    SELECT * INTO STRICT saved FROM webos_files.save_app_project('field-service/1-json-1',project_id,project_title,expected,body);
+    IF saved.size>134217728 THEN
+        RAISE EXCEPTION 'The accepted project exceeds 128 MiB' USING ERRCODE='22023';
+    END IF;
+    RETURN QUERY SELECT saved.id,saved.title,saved.revision,saved.digest,saved.size;
+END;
+$$;
+
+-- Team visits are bound to immutable project items. The grant authorizes a
+-- single stored visit revision regardless of how its manager opens the job.
+CREATE VIEW webos_field_service.active_project WITH (security_barrier=true) AS
+    SELECT e.subject,e.id,e.ordinal,e.size,false AS catalog FROM webos_files.current_entry e
+    JOIN webos_files.revision r USING(subject,id,ordinal)
+    WHERE NOT e.directory AND r.codec='field-service/1-json-1'
+    UNION ALL
+    SELECT a.subject,a.id,a.ordinal,a.size,true FROM webos_files.current_app_project a
+    WHERE a.codec='field-service/1-json-1';
+
+CREATE FUNCTION webos_field_service.project_for_manager(team uuid,names text[],item_id uuid,expected text)
+RETURNS webos_field_service.active_project LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text; entry webos_field_service.active_project;
+BEGIN
+    IF num_nonnulls(names,item_id)<>1 THEN
+        RAISE EXCEPTION 'Choose one saved Field Service project' USING ERRCODE='22023';
+    END IF;
+    IF item_id IS NULL THEN
+        SELECT e.subject,e.id,e.ordinal,e.size,false INTO entry
+        FROM webos_field_service.manager_file(team,names,expected) e;
+        RETURN entry;
+    END IF;
+    who:=webos_teams.manager(team);
+    PERFORM webos_files.require_app_project('field-service/1-json-1','read');
+    SELECT a.subject,a.id,a.ordinal,a.size,true INTO entry FROM webos_files.current_app_project a
+        WHERE (a.subject,a.id,a.codec)=(who,item_id,'field-service/1-json-1');
+    IF NOT FOUND THEN RAISE EXCEPTION 'Project unavailable' USING ERRCODE='WF404'; END IF;
+    IF expected IS DISTINCT FROM entry.id::text||'.'||entry.ordinal THEN
+        RAISE EXCEPTION 'Project has a newer accepted revision' USING ERRCODE='WF409';
+    END IF;
+    IF EXISTS(SELECT FROM webos_teams.project p WHERE (p.owner_subject,p.item)=(who,item_id) AND p.business<>team) THEN
+        RAISE EXCEPTION 'Choose a saved Field Service project for this business' USING ERRCODE='42501';
+    END IF;
+    RETURN entry;
+END;
+$$;
+
+CREATE FUNCTION webos_field_service.project_visit_options(team uuid,names text[],item_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE entry webos_field_service.active_project;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    entry:=webos_field_service.project_for_manager(team,names,item_id,expected);
+    RETURN jsonb_build_object(
+        'visits',coalesce((SELECT jsonb_agg(jsonb_build_object('branch',v.branch,'job',v.job,'visit',v.visit,
+            'title',v.title,'date',v.scheduled,'start',v.started,'end',v.ended)
+            ORDER BY v.scheduled,v.started,v.branch,v.job,v.visit)
+            FROM webos_field_service.saved_visits(webos_field_service.read_fields(entry.subject,entry.id,entry.ordinal)) v
+            WHERE v.ready AND NOT EXISTS(
+                SELECT FROM webos_field_service.visit_target t JOIN webos_field_service.visit_assignment a ON a.target=t.id
+                WHERE (t.owner_subject,t.item,t.branch,t.job,t.visit)=(entry.subject,entry.id,v.branch,v.job,v.visit)
+                AND a.revoked_at IS NULL AND a.expires_at>clock_timestamp())),'[]'),
+        'assignments',coalesce((SELECT jsonb_agg(jsonb_build_object('id',a.id,'worker',a.worker,'job',t.job,'branch',t.branch,
+            'visit',t.visit,'expires',a.expires_at,'revoked',a.revoked_at,'acceptedEdition',f.ordinal)
+            ORDER BY a.assigned_at,a.id)
+            FROM webos_field_service.visit_assignment a JOIN webos_field_service.visit_target t ON t.id=a.target
+            LEFT JOIN webos_field_service.visit_receipt r ON r.assignment=a.id
+            LEFT JOIN webos_exchange.file_revision f ON f.revision=r.accepted
+            WHERE (a.business,t.owner_subject,t.item)=(team,entry.subject,entry.id)),'[]'));
+END
+$$;
+
+CREATE FUNCTION webos_field_service.project_assign_visit(team uuid,names text[],item_id uuid,expected text,branch_key text,job_key text,
+    visit_key text,worker_id text,minutes integer) RETURNS uuid
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE entry webos_field_service.active_project; picked record; target_id uuid; bound uuid; stamp timestamptz; result uuid;
+BEGIN
+    IF minutes IS NULL OR minutes NOT BETWEEN 1 AND 1440 THEN
+        RAISE EXCEPTION 'Expect one to 1440 minutes of access' USING ERRCODE='22023';
+    END IF;
+    PERFORM pg_advisory_xact_lock(4831,0);
+    entry:=webos_field_service.project_for_manager(team,names,item_id,expected);
+    IF item_id IS NULL THEN
+        bound:=webos_teams.bind_project(team,names,expected,'field-service');
+    ELSE
+        bound:=webos_teams.bind_app_project(team,item_id,expected,'field-service/1-json-1');
+    END IF;
+    SELECT v.* INTO picked FROM webos_field_service.saved_visits(webos_field_service.read_fields(entry.subject,entry.id,entry.ordinal)) v
+    WHERE (v.branch,v.job,v.visit)=(branch_key,job_key,visit_key) AND v.ready;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose an open scheduled visit' USING ERRCODE='WF409'; END IF;
+    PERFORM FROM webos_identity.account a WHERE a.subject=worker_id AND NOT a.disabled FOR SHARE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Worker account unavailable' USING ERRCODE='42501'; END IF;
+    PERFORM webos_teams.set_grant(team,bound,worker_id,'field-service.complete-visit',true);
+    INSERT INTO webos_field_service.visit_target(owner_subject,item,branch,job,visit)
+        VALUES(entry.subject,entry.id,branch_key,job_key,visit_key)
+        ON CONFLICT (owner_subject,item,branch,job,visit) DO NOTHING;
+    SELECT t.id INTO STRICT target_id FROM webos_field_service.visit_target t
+        WHERE (t.owner_subject,t.item,t.branch,t.job,t.visit)=(entry.subject,entry.id,branch_key,job_key,visit_key);
+    stamp:=clock_timestamp();
+    UPDATE webos_field_service.visit_assignment a SET revoked_at=stamp
+        WHERE a.target=target_id AND a.revoked_at IS NULL AND a.expires_at<=stamp;
+    IF EXISTS(SELECT FROM webos_field_service.visit_assignment a WHERE a.target=target_id AND a.revoked_at IS NULL)
+        OR EXISTS(SELECT FROM webos_field_service.visit_receipt r WHERE r.target=target_id) THEN
+        RAISE EXCEPTION 'Visit is already assigned or completed' USING ERRCODE='WF409';
+    END IF;
+    INSERT INTO webos_field_service.visit_assignment(target,business,project,worker,schedule_digest,assigned_at,expires_at)
+        VALUES(target_id,team,bound,worker_id,picked.schedule_digest,stamp,stamp+make_interval(mins=>minutes)) RETURNING id INTO result;
+    RETURN result;
+END
+$$;
+
+CREATE FUNCTION webos_field_service.project_revoke_visit(team uuid,names text[],item_id uuid,expected text,assignment_id uuid) RETURNS void
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE entry webos_field_service.active_project;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    entry:=webos_field_service.project_for_manager(team,names,item_id,expected);
+    UPDATE webos_field_service.visit_assignment a SET revoked_at=coalesce(a.revoked_at,clock_timestamp())
+    FROM webos_field_service.visit_target t
+    WHERE (a.target,a.business,a.id,t.owner_subject,t.item)=(t.id,team,assignment_id,entry.subject,entry.id);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Visit assignment unavailable' USING ERRCODE='42501'; END IF;
+END
+$$;
+
+CREATE OR REPLACE FUNCTION webos_field_service.visit_options(team uuid,names text[],expected text) RETURNS jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_field_service.project_visit_options(team,names,NULL,expected);
+$$;
+
+CREATE FUNCTION webos_field_service.catalog_visit_options(team uuid,item_id uuid,expected text) RETURNS jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_field_service.project_visit_options(team,NULL,item_id,expected);
+$$;
+
+CREATE OR REPLACE FUNCTION webos_field_service.assign_visit(team uuid,names text[],expected text,branch_key text,job_key text,visit_key text,worker_id text,minutes integer) RETURNS uuid
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_field_service.project_assign_visit(team,names,NULL,expected,branch_key,job_key,visit_key,worker_id,minutes);
+$$;
+
+CREATE FUNCTION webos_field_service.catalog_assign_visit(team uuid,item_id uuid,expected text,branch_key text,job_key text,visit_key text,worker_id text,minutes integer) RETURNS uuid
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_field_service.project_assign_visit(team,NULL,item_id,expected,branch_key,job_key,visit_key,worker_id,minutes);
+$$;
+
+CREATE OR REPLACE FUNCTION webos_field_service.revoke_visit(team uuid,names text[],expected text,assignment_id uuid) RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_field_service.project_revoke_visit(team,names,NULL,expected,assignment_id);
+$$;
+
+CREATE FUNCTION webos_field_service.catalog_revoke_visit(team uuid,item_id uuid,expected text,assignment_id uuid) RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_field_service.project_revoke_visit(team,NULL,item_id,expected,assignment_id);
+$$;
+
+CREATE OR REPLACE FUNCTION webos_field_service.my_visits() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.actor('read');
+BEGIN
+    IF NOT webos_files.preview_available('field-service') THEN RAISE EXCEPTION 'Field Service preview unavailable' USING ERRCODE='42501'; END IF;
+    RETURN coalesce((
+        SELECT jsonb_agg(jsonb_build_object('business',b.id,'businessName',b.name,'assignment',a.id,'title',v.title,
+            'date',v.scheduled,'start',v.started,'end',v.ended,'notes',v.notes,'revision',e.id::text||'.'||e.ordinal::text,
+            'acceptedRevision',CASE WHEN f.ordinal IS NOT NULL THEN e.id::text||'.'||f.ordinal::text END)
+            ORDER BY v.scheduled,v.started,a.id)
+        FROM webos_field_service.visit_assignment a JOIN webos_field_service.visit_target t ON t.id=a.target
+        JOIN webos_teams.project p ON (p.business,p.project,p.owner_subject,p.item)=(a.business,a.project,t.owner_subject,t.item)
+        JOIN webos_teams.business b ON b.id=a.business
+        JOIN webos_teams.project_grant g ON (g.business,g.project,g.subject,g.command)=(a.business,a.project,who,'field-service.complete-visit')
+        JOIN webos_teams.member m ON (m.business,m.subject,m.role)=(p.business,p.owner_subject,'manager')
+        JOIN webos_identity.account u ON u.subject=p.owner_subject AND NOT u.disabled
+        JOIN webos_teams.enrolled owner_admission ON owner_admission.subject=p.owner_subject
+        JOIN webos_files.home h ON h.subject=p.owner_subject AND h.enabled AND h.state='ready'
+        JOIN webos_files.home_permission hp ON (hp.subject,hp.operation,hp.allowed)=(h.subject,'read',true)
+        JOIN webos_files.app_preview preview ON (preview.subject,preview.app)=(p.owner_subject,'field-service')
+        JOIN webos_field_service.active_project e ON (e.subject,e.id)=(t.owner_subject,t.item)
+        CROSS JOIN LATERAL webos_field_service.saved_visits(webos_field_service.read_fields(e.subject,e.id,e.ordinal)) v
+        LEFT JOIN webos_field_service.visit_receipt r ON (r.target,r.assignment)=(t.id,a.id)
+        LEFT JOIN webos_exchange.file_revision f ON f.revision=r.accepted
+        WHERE a.worker=who AND a.revoked_at IS NULL AND a.expires_at>clock_timestamp()
+          AND (v.branch,v.job,v.visit)=(t.branch,t.job,t.visit)
+          AND (f.ordinal IS NOT NULL OR v.ready AND v.schedule_digest=a.schedule_digest)
+    ),'[]');
+END
+$$;
+
+CREATE OR REPLACE FUNCTION webos_field_service.complete_visit(team uuid,assignment_id uuid,request uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text; a webos_field_service.visit_assignment; target webos_field_service.visit_target; project webos_teams.project;
+    entry webos_field_service.active_project; spec webos_files.project_codec; prior webos_field_service.visit_receipt;
+    picked record; doc jsonb; payload bytea; stamp timestamptz; edition bigint; accepted_digest text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_teams.actor('replace');
+    SELECT * INTO a FROM webos_field_service.visit_assignment v WHERE (v.business,v.id,v.worker)=(team,assignment_id,who);
+    IF NOT FOUND OR a.revoked_at IS NOT NULL OR a.expires_at<=clock_timestamp() THEN
+        RAISE EXCEPTION 'Visit assignment unavailable' USING ERRCODE='42501';
+    END IF;
+    project:=webos_teams.assigned_project(team,a.project,'field-service','field-service.complete-visit','replace');
+    SELECT * INTO STRICT target FROM webos_field_service.visit_target t WHERE t.id=a.target;
+    IF (target.owner_subject,target.item) IS DISTINCT FROM (project.owner_subject,project.item)
+        OR NOT EXISTS(SELECT FROM webos_files.app_preview p WHERE (p.subject,p.app)=(project.owner_subject,'field-service') FOR SHARE) THEN
+        RAISE EXCEPTION 'Visit assignment unavailable' USING ERRCODE='42501';
+    END IF;
+    SELECT * INTO entry FROM webos_field_service.active_project e WHERE (e.subject,e.id)=(target.owner_subject,target.item);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Visit assignment unavailable' USING ERRCODE='42501'; END IF;
+    IF request IS NULL OR expected IS NULL THEN RAISE EXCEPTION 'An exact revision and request ID are required' USING ERRCODE='22023'; END IF;
+    SELECT * INTO prior FROM webos_field_service.visit_receipt r WHERE r.target=target.id;
+    IF FOUND THEN
+        SELECT f.ordinal INTO STRICT edition FROM webos_exchange.file_revision f
+        WHERE (f.revision,f.owner_subject,f.item)=(prior.accepted,target.owner_subject,target.item);
+        IF (prior.assignment,prior.request_id,entry.id::text||'.'||(edition-1)::text) IS DISTINCT FROM
+                 (assignment_id,request,expected) THEN RAISE EXCEPTION 'This visit has already been completed' USING ERRCODE='WF409'; END IF;
+        SELECT e.accepted_at,e.digest INTO STRICT stamp,accepted_digest FROM webos_files.revision e
+        WHERE (e.subject,e.id,e.ordinal)=(target.owner_subject,target.item,edition);
+    ELSE
+        -- The command grant can complete this one visit without a launcher
+        -- grant or general read access to the owner's file.
+        IF expected IS DISTINCT FROM entry.id::text||'.'||entry.ordinal::text THEN
+            RAISE EXCEPTION 'Project has a newer accepted revision' USING ERRCODE='WF409';
+        END IF;
+        IF NOT EXISTS(SELECT FROM webos_field_service.native_editions d
+                WHERE (d.owner_subject,d.item,d.ordinal)=(entry.subject,entry.id,entry.ordinal)) THEN
+            RAISE EXCEPTION 'Expected a saved Field Service edition' USING ERRCODE='WF409';
+        END IF;
+        SELECT * INTO STRICT spec FROM webos_files.project_codec WHERE codec='field-service/1-json-1';
+        doc:=convert_from(webos_files.revision_bytes(entry.subject,entry.id,entry.ordinal),'UTF8')::jsonb;
+        SELECT v.* INTO picked FROM webos_field_service.saved_visits(doc) v
+          WHERE (v.branch,v.job,v.visit)=(target.branch,target.job,target.visit) AND v.ready AND v.schedule_digest=a.schedule_digest;
+        IF NOT FOUND THEN RAISE EXCEPTION 'Visit has changed or is already complete' USING ERRCODE='WF409'; END IF;
+        stamp:=clock_timestamp();
+        edition:=entry.ordinal+1;
+        doc:=jsonb_set(doc,picked.doc_path||ARRAY['completedAt'],to_jsonb(webos_field_service.completion_stamp(stamp)),true);
+        payload:=webos_files.write_generated(spec,entry.subject,entry.id,edition,doc);
+        IF entry.catalog AND octet_length(payload)>134217728 THEN
+            RAISE EXCEPTION 'The accepted project exceeds 128 MiB' USING ERRCODE='22023';
+        END IF;
+        PERFORM webos_files.check_quota(entry.subject,octet_length(payload)-entry.size,0);
+        accepted_digest:=encode(sha256(payload),'hex');
+        INSERT INTO webos_files.revision(subject,id,ordinal,digest,actor,accepted_at,codec,export_size)
+            VALUES(entry.subject,entry.id,edition,accepted_digest,who,stamp,spec.codec,octet_length(payload));
+        INSERT INTO webos_field_service.visit_receipt VALUES(target.id,assignment_id,request,
+            webos_exchange.reference(entry.subject,entry.id,edition));
+    END IF;
+    RETURN jsonb_build_object('assignment',assignment_id,'requestId',request,'acceptedRevision',entry.id::text||'.'||edition::text,
+        'digest',accepted_digest,'recordedAt',stamp);
+END
+$$;
+
+REVOKE ALL ON FUNCTION
+    webos_field_service.project_visit_options(uuid,text[],uuid,text),
+    webos_field_service.project_assign_visit(uuid,text[],uuid,text,text,text,text,text,integer),
+    webos_field_service.project_revoke_visit(uuid,text[],uuid,text,uuid),
+    webos_field_service.project_for_manager(uuid,text[],uuid,text),
+    webos_field_service.catalog_visit_options(uuid,uuid,text),
+    webos_field_service.catalog_assign_visit(uuid,uuid,text,text,text,text,text,integer),
+    webos_field_service.catalog_revoke_visit(uuid,uuid,text,uuid),
+    webos_field_service.list_projects(uuid),
+    webos_field_service.open_project(uuid,text),
+    webos_field_service.save_project(uuid,text,text,bytea) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION
+    webos_field_service.catalog_visit_options(uuid,uuid,text),
+    webos_field_service.catalog_assign_visit(uuid,uuid,text,text,text,text,text,integer),
+    webos_field_service.catalog_revoke_visit(uuid,uuid,text,uuid),
+    webos_field_service.list_projects(uuid),
+    webos_field_service.open_project(uuid,text),
+    webos_field_service.save_project(uuid,text,text,bytea) TO :"files_role";
+COMMIT;
