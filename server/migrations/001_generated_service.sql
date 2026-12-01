@@ -171,8 +171,8 @@ LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
                 FROM jsonb_each(CASE WHEN jsonb_typeof(t.data)='object' THEN t.data ELSE '{}' END) x(k,v)
             UNION ALL
             SELECT CASE
-                WHEN v->>'id' ~ '^[A-Za-z0-9_-]{1,128}$' AND count(*) OVER(PARTITION BY v->>'id')=1 THEN 'i:'||(v->>'id')
                 WHEN t.path[cardinality(t.path)]='k:branches' THEN 'b:'||(v#>>'{branch,id}')
+                WHEN v->>'id' ~ '^[A-Za-z0-9_-]{1,128}$' AND count(*) OVER(PARTITION BY v->>'id')=1 THEN 'i:'||(v->>'id')
                 WHEN t.path[cardinality(t.path)]=ANY(ARRAY['k:assignees','k:jobIds','k:visitIds']) AND v#>>'{}' ~ '^[A-Za-z0-9_-]{1,128}$'
                     AND count(*) OVER(PARTITION BY v)=1 THEN 'm:'||(v#>>'{}')
                 ELSE 'n:'||n::text END,n::integer,v

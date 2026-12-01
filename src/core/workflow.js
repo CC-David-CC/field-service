@@ -398,6 +398,7 @@ export async function duplicateDoc(store, coll, id, today = localToday()) {
   copy.number = await store.nextNumber(coll);
   if (coll === 'quotes') copy.status = 'draft';
   if (coll === 'jobs') {
+    delete copy.extraCharges;
     // A copy starts unscheduled rather than with visits in the past.
     if (copy.schedule?.start && copy.schedule.start < today) copy.schedule = { ...copy.schedule, start: null };
     copy.visits = buildVisits(copy.schedule?.start ? copy.schedule : null, copy.assignees, []);

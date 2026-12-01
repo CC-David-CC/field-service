@@ -10,7 +10,7 @@ export default defineConfig({
     name:'field-service-hosted-assets',
     generateBundle() {
       const add = name => this.emitFile({type:'asset',fileName:name,source:readFileSync(join('public',name))});
-      for (const name of ['manifest.json','favicon.ico']) add(name);
+      for (const name of ['manifest.json','favicon.ico','work-visits.mjs']) add(name);
       for (const folder of ['icons','legal']) for (const name of readdirSync(join('public',folder))) add(folder+'/'+name);
     },
   }],

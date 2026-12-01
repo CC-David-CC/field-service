@@ -18,6 +18,7 @@ import { timeline } from './docview.js';
 import { visitDialog } from './visit-dialog.js';
 import { entryMinutes } from './timesheets-core.js';
 import { attachmentsCard } from './attachments.js';
+import { disputedChargesCard } from './disputed-charges.js';
 import { currentProjectFiles, deleteAttachments } from '../files.js';
 
 function visitLabel(date, today) {
@@ -273,7 +274,7 @@ export function render(ctx) {
       status === 'requires_invoicing' ? h('div.notice.warning', { style: { marginBottom: '16px' } }, icon('receipt-text'), h('span', job.billing === 'per_visit' ? `${uninvoicedDone.length === 1 ? 'A completed visit is' : `${uninvoicedDone.length} completed visits are`} not invoiced yet.` : 'All visits are complete. Create an invoice to get paid.')) : null,
       h(
         'div.detail',
-        h('div.detail-main', summary, visitsCard, checklistCard('jobs', job), itemsCard, invoicesCard, attachmentsCard('jobs', job, { title: 'Photos and files' })),
+        h('div.detail-main', summary, visitsCard, checklistCard('jobs', job), itemsCard, disputedChargesCard(store, job), invoicesCard, attachmentsCard('jobs', job, { title: 'Photos and files' })),
         h(
           'div.detail-aside',
           clientCard(client, job.propertyId),

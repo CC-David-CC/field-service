@@ -142,5 +142,177 @@ def replay(database, starter, reference):
         check('Generated administrative revisions store zero serialized project blobs',sql(
             "SELECT count(*) FROM webos_files.revision r JOIN webos_files.content c USING(digest) "
             "WHERE r.subject=%s AND r.codec='field-service/1-json-1'",(manager[0],)).fetchone()==(0,))
+        team=uuid4()
+        other_team=uuid4()
+        worker=account('field-service')
+        robot=account()
+        route_path='Rain reschedule.fieldservice'
+
+        def options(row):
+            return sql('SELECT webos_field_service.visit_options(%s,%s,%s)',(team,[route_path],ref(row))).fetchone()[0]
+
+        def assigned():
+            return sql('SELECT webos_field_service.my_visits()').fetchone()[0]
+
+        def assign(row,visit,identity):
+            return sql("SELECT webos_field_service.assign_visit(%s,%s,%s,'@primary','tree004',%s,%s,60)",
+                       (team,[route_path],ref(row),visit,identity[0])).fetchone()[0]
+
+        def complete(assignment,request,base,signed_team=team):
+            return sql('SELECT webos_field_service.complete_visit(%s,%s,%s,%s)',
+                       (signed_team,assignment,request,ref(base))).fetchone()[0]
+
+        with session(manager):
+            sql('SELECT webos_teams.create_business(%s,%s)',(team,'Branch and Bough fixture'))
+            sql('SELECT webos_teams.create_business(%s,%s)',(other_team,'Unrelated service business'))
+            route=save(route_path,starter)
+            reject('A non-member cannot be assigned a service visit','42501',lambda:assign(route,'visit1',worker))
+            for member in (worker,robot):
+                sql('SELECT webos_teams.set_worker(%s,%s,true)',(team,member[0]))
+            former=assign(route,'visit1',worker)
+            reject('An active visit cannot be silently reassigned','WF409',lambda:assign(route,'visit1',robot))
+            check('The manager sees an active assignment on the calibrated project edition',
+                  len(options(route)['assignments'])==1 and options(route)['assignments'][0]['id']==str(former))
+        with session(worker):
+            view,=assigned()
+            check('The worker sees only assigned service details',view['assignment']==str(former)
+                  and view['date']=='2026-11-05' and set(view)=={'business','businessName','assignment','title',
+                  'date','start','end','notes','revision','acceptedRevision'})
+            reject('A visit grant cannot open the owner’s file','WF409',lambda:opened(route_path,route))
+            reject('A worker cannot assign a coworker','42501',lambda:assign(route,'visit0',robot))
+            reject('An assignment from another business is refused','42501',lambda:complete(former,uuid4(),route,other_team))
+
+        with session(manager):
+            changed=deepcopy(starter)
+            visits=changed['backup']['collections']['jobs'][0]['visits']
+            visits[0]['date']='2026-11-04'
+            visits[1]['date']='2026-11-10'
+            moved=save(route_path,changed,route)
+            check('Both weather changes keep the original visit IDs',[(v['id'],v['date']) for v in
+                  opened(route_path,moved)['backup']['collections']['jobs'][0]['visits']]==[('visit0','2026-11-04'),('visit1','2026-11-10')])
+            check('Rescheduling retires the prior assignment',bool(options(moved)['assignments'][0]['revoked']))
+            human=assign(moved,'visit0',worker)
+            machine=assign(moved,'visit1',robot)
+            changed['backup']['collections']['jobs'][0]['instructions']='Preserve this manager revision'
+            fresh=save(route_path,changed,moved)
+        with session(worker):
+            view,=assigned()
+            check('Worker can reopen the new scope without seeing the robot’s visit',view['assignment']==str(human)
+                  and view['date']=='2026-11-04' and view['revision']==ref(fresh))
+            reject('A retired assignment cannot submit completion','42501',lambda:complete(former,uuid4(),fresh))
+            reject('An otherwise valid assignment refuses an old Files edition','WF409',lambda:complete(human,uuid4(),moved))
+            reject('Worker cannot use the robot’s assignment','42501',lambda:complete(machine,uuid4(),fresh))
+            human_key=uuid4()
+            human_result=complete(human,human_key,fresh)
+            check('Same request returns the same immutable signed visit receipt',complete(human,human_key,fresh)==human_result)
+            reject('A different request cannot repeat the completion','WF409',lambda:complete(human,uuid4(),fresh))
+            check('A worker can reopen their accepted completion',assigned()[0]['acceptedRevision']==human_result['acceptedRevision'])
+        with session(robot):
+            reject('A command-only service identity cannot list Field Service project data','42501',assigned)
+            reject('A service identity has no managerial permissions','42501',lambda:options(fresh))
+
+        def latest(path):
+            return sql('SELECT id,ordinal,digest,size FROM webos_files.file_info(%s)',([path],)).fetchone()
+
+        sql("UPDATE webos_field_service.visit_assignment SET assigned_at=clock_timestamp()-interval '2 minutes',"
+            " expires_at=clock_timestamp()-interval '1 minute' WHERE id=%s",(machine,))
+        with session(manager):
+            human_done=latest(route_path)
+            check('The new manager instruction survived worker completion',opened(route_path,human_done)
+                  ['backup']['collections']['jobs'][0]['instructions']=='Preserve this manager revision')
+        with session(robot):
+            reject('An expired service assignment cannot complete','42501',lambda:complete(machine,uuid4(),human_done))
+        with session(manager):
+            timed=assign(human_done,'visit1',robot)
+            sql('SELECT webos_teams.set_worker(%s,%s,false)',(team,robot[0]))
+            sql('SELECT webos_teams.set_worker(%s,%s,true)',(team,robot[0]))
+        with session(robot):
+            reject('Rejoining does not restore a removed service assignment','42501',lambda:complete(timed,uuid4(),human_done))
+        with session(manager):
+            renewed=assign(human_done,'visit1',robot)
+        with session(robot):
+            robot_key=uuid4()
+            robot_result=complete(renewed,robot_key,human_done)
+            check('A narrowly assigned service identity can complete and retry its own visit',
+                  complete(renewed,robot_key,human_done)==robot_result)
+
+        with session(manager):
+            all_done=latest(route_path)
+            ready=opened(route_path,all_done)
+            job=ready['backup']['collections']['jobs'][0]
+            check('The manager opened both exact signed completions and the original attachment',
+                  all(v['completedAt'] for v in job['visits']) and ready['files']==starter['files']
+                  and ready['backup']['collections']['payments']==starter['backup']['collections']['payments'])
+            bad=deepcopy(ready)
+            bad['backup']['collections']['jobs'][0]['visits'][0]['completedAt']=None
+            reject('The owner cannot clear an accepted signed completion','WF409',lambda:save(route_path,bad,all_done))
+            bad=deepcopy(ready)
+            bad['backup']['collections']['jobs'][0]['visits'][0]['date']='2026-11-05'
+            reject('The owner cannot rewrite a signed visit date','WF409',lambda:save(route_path,bad,all_done))
+            ready['backup']['collections']['jobs'][0]['instructions']='Post-completion manager note'
+            note=save(route_path,ready,all_done)
+            check('The owner can still save unrelated project edits',opened(route_path,note)==ready)
+            imported=save('Copied finished job.fieldservice',ready)
+            check('Copying a project preserves editable facts with a distinct Files identity',opened('Copied finished job.fieldservice',imported)==ready
+                  and imported[0]!=all_done[0])
+        with session(manager):
+            evidence=next(a for a in reference['backup']['collections']['jobs'][0]['attachments']
+                          if a['path'].endswith('disputed draft.txt'))
+            ready['files'][evidence['path']]=reference['files'][evidence['path']]
+            charge={'id':'extra75','title':'Disputed delay charge','amount':7500,
+                    'reason':'Rain delay was not billable','evidence':evidence['path']}
+            job=ready['backup']['collections']['jobs'][0]
+            job['attachments'].append(evidence)
+            job['extraCharges']=[charge]
+            staged=deepcopy(ready)
+            staged['backup']['collections']['jobs'][0]['extraCharges'][0]['withdrawal']='Withdraw the unapproved extra'
+            reject('An unsaved dispute cannot claim an accepted withdrawal','WF409',lambda:save(route_path,staged,note))
+            recorded=save(route_path,ready,note)
+            check('Recording the dispute preserves the source attachment and its exact amount',
+                  opened(route_path,recorded)['backup']['collections']['jobs'][0]['extraCharges']==[charge])
+            bad=deepcopy(staged)
+            bad['backup']['collections']['jobs'][0]['extraCharges'][0]['amount']=9000
+            reject('Withdrawing a different charge is refused','WF409',lambda:save(route_path,bad,recorded))
+            settled=save(route_path,staged,recorded)
+            issued=deepcopy(staged)
+            lists=issued['backup']['collections']
+            reference_records=reference['backup']['collections']
+            lists['invoices']=deepcopy(reference_records['invoices'])
+            lists['payments']=deepcopy(reference_records['payments'])
+            first_payment=lists['payments'][0]
+            second_payment=dict(first_payment,id='closing350',amount=35000,reference='FINAL-004')
+            lists['payments'].append(second_payment)
+            close=save(route_path,issued,settled)
+            check('The issued invoice reopens with a $100 deposit and $350 closing payment',
+                  opened(route_path,close)==issued and sum(p['amount'] for p in lists['payments'])==45000
+                  and {p['invoiceId'] for p in lists['payments']}=={lists['invoices'][0]['id']})
+            check('The withdrawn $75 remains outside the issued invoice',
+                  sum(i['qty']*i['unitPrice'] for i in lists['invoices'][0]['items'])==45000)
+            bad=deepcopy(issued)
+            bad['backup']['collections']['jobs'][0]['extraCharges'][0]['withdrawal']='Rewritten after approval'
+            reject('Reason for an accepted withdrawal is immutable','WF409',lambda:save(route_path,bad,close))
+            bad=deepcopy(issued)
+            bad['backup']['collections']['jobs'][0]['extraCharges'][0]['evidence']='missing-draft.txt'
+            reject('A withdrawn charge must retain its actual attached evidence','22023',lambda:save(route_path,bad,close))
+            copied=save('Withdrawal copy.fieldservice',issued)
+            check('Reimporting the finished file preserves the withdrawal and both receipts',
+                   opened('Withdrawal copy.fieldservice',copied)==issued)
+        check('The owner accepted one withdrawal and reimport has a separate receiving revision',sql(
+            "SELECT w.item,w.source,r.actor FROM webos_field_service.charge_withdrawal w "
+            "JOIN webos_files.revision r ON (r.subject,r.id,r.ordinal)=(w.subject,w.item,w.edition) "
+            "WHERE w.subject=%s ORDER BY r.accepted_at",(manager[0],)).fetchall()
+            ==[(recorded[0],'recorded',manager[0]),(copied[0],'imported',manager[0])])
+        with session(robot):
+            check('Reopening and later owner edits leave the original command receipt exact',
+                  complete(renewed,robot_key,human_done)==robot_result)
+        check('PostgreSQL independently ties each receipt to the original signing account and exact Files digest',sql(
+            'SELECT r.actor,r.digest FROM webos_field_service.visit_receipt v '
+            'JOIN webos_exchange.file_revision f ON f.revision=v.accepted '
+            'JOIN webos_files.revision r ON (r.subject,r.id,r.ordinal)=(f.owner_subject,f.item,f.ordinal) '
+            'WHERE f.owner_subject=%s ORDER BY f.ordinal',(manager[0],)).fetchall()
+            ==[(worker[0],human_result['digest']),(robot[0],robot_result['digest'])])
+        check('Role-scoped changes and copies produce no stored serialized project',sql(
+            "SELECT count(*) FROM webos_files.revision WHERE subject=%s AND codec='field-service/1-json-1' AND opaque_digest IS NOT NULL",
+            (manager[0],)).fetchone()==(0,))
         db.rollback()
     return {'count':len(checks),'checks':checks}

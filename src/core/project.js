@@ -40,6 +40,19 @@ export function validateProjectBackup(backup) {
         throw new Error('A visit has a missing or unrelated invoice.');
       }
     }
+    if (job.extraCharges !== undefined) {
+      const paths = new Set((job.attachments || []).map(({path}) => path));
+      const charges = job.extraCharges;
+      const text = (value, limit) => typeof value === 'string' && value.trim().length > 0 && value.trim().length <= limit;
+      if (!Array.isArray(charges) || charges.some((charge) => !charge || typeof charge.id !== 'string' ||
+          !/^[A-Za-z0-9_-]{1,128}$/.test(charge.id) || !text(charge.title,120) || !text(charge.reason,500) ||
+          !Number.isSafeInteger(charge.amount) || charge.amount <= 0 ||
+          (charge.withdrawal !== undefined && !text(charge.withdrawal,500)) ||
+          (charge.evidence !== undefined && !paths.has(charge.evidence))) ||
+          new Set(charges.map(({id}) => id)).size !== charges.length) {
+        throw new Error('Invalid disputed charge or supporting attachment.');
+      }
+    }
   }
   for (const { jobId } of collections.quotes) {
     if (jobId && !jobs.has(jobId)) throw new Error('A quote refers to a missing job.');
