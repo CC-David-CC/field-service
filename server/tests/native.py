@@ -11,10 +11,12 @@ from uuid import uuid4
 import psycopg
 
 
-def replay(database, starter, reference, *, catalog=False):
-    if not database.startswith('webos_qa_field_service'):
+def replay(database, starter, reference, *, catalog=False, registered=False):
+    release_restore = registered and database == 'webos_qa_lantern_financing_verified01'
+    if not (database.startswith('webos_qa_field_service') or release_restore):
         raise ValueError('Use an isolated Field Service database')
     checks=[]
+    subject=None
     with psycopg.connect(dbname=database) as db:
         sql=db.execute
         sql("SET LOCAL statement_timeout='65s'")
@@ -32,13 +34,16 @@ def replay(database, starter, reference, *, catalog=False):
                 (subject,'qafield'+uuid4().hex[:12],'unusable'))
             sql('INSERT INTO webos_identity.registered_session VALUES(%s,%s,%s,0,%s,%s,%s)',
                 (secrets.token_urlsafe(32),sid,subject,int(time.time())+1600,x,y))
-            sql('INSERT INTO webos_teams.enrolled VALUES(%s)',(subject,))
-            for app in previews:
-                sql('INSERT INTO webos_files.app_preview VALUES(%s,%s)',(app,subject))
+            if not registered:
+                sql('INSERT INTO webos_teams.enrolled VALUES(%s)',(subject,))
+                for app in previews:
+                    sql('INSERT INTO webos_files.app_preview VALUES(%s,%s)',(app,subject))
             return subject,sid,x,y,*epochs
 
         @contextmanager
         def session(identity):
+            nonlocal subject
+            subject=identity[0]
             with db.transaction():
                 sql('SET LOCAL ROLE webos_live_files')
                 assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
@@ -53,7 +58,7 @@ def replay(database, starter, reference, *, catalog=False):
             return f'{row[0]}.{row[1]}'
 
         ids={}
-        written=set()
+        written={}
 
         def item(path):
             return ids.setdefault(path, uuid4())
@@ -67,7 +72,7 @@ def replay(database, starter, reference, *, catalog=False):
             if catalog:
                 row=catalog_row(sql('SELECT * FROM webos_field_service.save_project(%s,%s,%s,%s)',
                     (item(path),path,ref(prior) if prior else None,body)).fetchone())
-                written.add(row[0])
+                written.setdefault(subject,set()).add(row[0])
                 return row
             return sql('SELECT * FROM webos_files.accept_transfer(%s,%s,%s,%s,%s)',
                        ([path],prior[2] if prior else None,body,sha256(body).hexdigest(),ref(prior) if prior else None)).fetchone()
@@ -95,6 +100,12 @@ def replay(database, starter, reference, *, catalog=False):
         outsider=account('field-service')
         path='TREE-004.fieldservice'
         first_attachment,=starter['files']
+        if registered:
+            with session(ordinary):
+                reject('The catalog stays restricted during preview','42501',
+                       lambda:sql('SELECT * FROM webos_field_service.list_projects(NULL)'))
+            sql("INSERT INTO webos_files.released_app VALUES ('field-service')")
+            sql('INSERT INTO webos_teams.registered_access VALUES (true)')
         with session(manager):
             first=save(path,starter)
             check('The ZIP starter reconstructs exactly',opened(path,first)==starter)
@@ -140,8 +151,13 @@ def replay(database, starter, reference, *, catalog=False):
             reject('The Files runtime role cannot read raw Field Service facts','42501',lambda:sql('SELECT * FROM webos_field_service.field_fact'))
 
         with session(ordinary):
-            reject('An ordinary account cannot import a project for the restricted app',
-                   '42501',lambda:save('Unenrolled.fieldservice',starter))
+            if registered:
+                accepted_copy=save('Ordinary work visit.fieldservice',starter)
+                check('An ordinary account can reopen its own visit project',
+                      opened('Ordinary work visit.fieldservice',accepted_copy)==starter)
+            else:
+                reject('An ordinary account cannot import a project for the restricted app',
+                       '42501',lambda:save('Unenrolled.fieldservice',starter))
         with session(outsider):
             reject('Knowing a project ID and revision does not grant access','WF404' if catalog else 'WF409',lambda:opened(path,accepted))
         with session(manager):
@@ -164,6 +180,8 @@ def replay(database, starter, reference, *, catalog=False):
         other_team=uuid4()
         worker=account('field-service')
         robot=account()
+        if registered:
+            sql('INSERT INTO webos_files.command_only_account VALUES(%s)',(robot[0],))
         route_path='Rain reschedule.fieldservice'
 
         def options(row):
@@ -353,6 +371,6 @@ def replay(database, starter, reference, *, catalog=False):
                   sql('SELECT count(*) FROM webos_files.location WHERE id=ANY(%s)',(list(ids.values()),)).fetchone()==(0,))
             with session(manager):
                 rows=sql('SELECT id FROM webos_field_service.list_projects(NULL)').fetchall()
-                check('The manager catalog lists exactly its own saved project IDs',{row[0] for row in rows}==written)
+                check('The manager catalog lists exactly its own saved project IDs',{row[0] for row in rows}==written[manager[0]])
         db.rollback()
     return {'catalog':catalog,'count':len(checks),'checks':checks}
