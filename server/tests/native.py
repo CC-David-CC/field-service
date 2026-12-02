@@ -11,15 +11,26 @@ from uuid import uuid4
 import psycopg
 
 
-def replay(database, starter, reference, *, catalog=False, registered=False):
+def replay(database, starter, reference, *, catalog=False, registered=False, retirement=False, migrations=()):
     release_restore = registered and database == 'webos_qa_lantern_financing_verified01'
-    if not (database.startswith('webos_qa_field_service') or release_restore):
+    if retirement:
+        expected,count = ('webos_qa_retired_hiring_package01',228) if migrations else ('webos_qa_retired_field_service_package01',230)
+        if not registered or database!=expected:
+            raise ValueError('Use the isolated Field Service retirement restore')
+    elif not (database.startswith('webos_qa_field_service') or release_restore):
         raise ValueError('Use an isolated Field Service database')
     checks=[]
     subject=None
     with psycopg.connect(dbname=database) as db:
         sql=db.execute
         sql("SET LOCAL statement_timeout='65s'")
+        if retirement:
+            assert sql('SELECT count(*) FROM webos_release.migration').fetchone()==(count,)
+            if migrations:
+                sql('SET LOCAL ROLE webos_live_migrator')
+                for migration in migrations:
+                    sql(migration)
+                sql('RESET ROLE')
         epochs=sql('SELECT t.epoch::text,a.epoch::text FROM webos_files.tree_authority t '
                    'CROSS JOIN webos_files.admission_authority a').fetchone()
 
@@ -41,7 +52,7 @@ def replay(database, starter, reference, *, catalog=False, registered=False):
             return subject,sid,x,y,*epochs
 
         @contextmanager
-        def session(identity):
+        def session(identity, ready=True):
             nonlocal subject
             subject=identity[0]
             with db.transaction():
@@ -49,7 +60,7 @@ def replay(database, starter, reference, *, catalog=False, registered=False):
                 assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
                 for key,value in zip(('subject','session','key_x','key_y','tree_epoch','admission_epoch'),identity,strict=True):
                     sql('SELECT set_config(%s,%s,true)',('webos_files.'+key,value))
-                if sql('SELECT webos_files.open_home()').fetchone()==('pending',):
+                if ready and sql('SELECT webos_files.open_home()').fetchone()==('pending',):
                     sql("SELECT webos_files.finish_tree_home(ARRAY['Documents'])")
                 yield
                 sql('RESET ROLE')
@@ -100,7 +111,7 @@ def replay(database, starter, reference, *, catalog=False, registered=False):
         outsider=account('field-service')
         path='TREE-004.fieldservice'
         first_attachment,=starter['files']
-        if registered:
+        if registered and not retirement:
             with session(ordinary):
                 reject('The catalog stays restricted during preview','42501',
                        lambda:sql('SELECT * FROM webos_field_service.list_projects(NULL)'))
@@ -372,5 +383,105 @@ def replay(database, starter, reference, *, catalog=False, registered=False):
             with session(manager):
                 rows=sql('SELECT id FROM webos_field_service.list_projects(NULL)').fetchall()
                 check('The manager catalog lists exactly its own saved project IDs',{row[0] for row in rows}==written[manager[0]])
+        if retirement:
+            def one(query,*args):
+                return sql(query,args).fetchone()[0]
+
+            def purge():
+                with db.transaction():
+                    sql('SET LOCAL ROLE webos_live_renewal')
+                    assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
+                    stats=one('SELECT webos_credit.purge_retired_files(%s)',manager[0])
+                    sql('RESET ROLE')
+                    return stats
+
+            def revisions(row):
+                return [r[0] for r in sql('SELECT ordinal FROM webos_files.revision '
+                    'WHERE (subject,id)=(%s,%s) ORDER BY ordinal',(manager[0],row[0]))]
+
+            with session(manager):
+                draft_data=('Private job fixture '+uuid4().hex).encode()
+                draft_path='files/jobs/private-service-note.txt'
+                draft_attachment=dict(evidence,id='private-service-note',path=draft_path,name='Private service note.txt',size=len(draft_data))
+                draft=deepcopy(issued)
+                draft['files'][draft_path]=base64.b64encode(draft_data).decode()
+                draft_job=draft['backup']['collections']['jobs'][0]
+                draft_job['instructions']='Private late note'
+                draft_job['attachments'].append(draft_attachment)
+                late=save(route_path,draft,close)
+                reject('Files cannot call the retirement phase or its shared temporal helper','42501',lambda:one(
+                    "SELECT webos_files.prune_temporal_periods('webos_field_service.field_fact',%s,%s,'{}')",manager[0],late[0]))
+                assert late[1]==close[1]+1
+                route_path='Unfinished visit only.fieldservice'
+                unfinished=save(route_path,starter)
+                no_receipt=assign(unfinished,'visit0',worker)
+            route_path='Rain reschedule.fieldservice'
+            reject('Renewal cannot purge an active field-service owner','42501',purge)
+            one('SELECT webos_exchange.reference(%s,%s,%s)',manager[0],*close[:2])
+            one('SELECT webos_credit.finish_signup(%s)',manager[0])
+            charge_id=str(uuid4())
+            one("SELECT webos_ledger.reserve_charge(%s,%s,9801,'Synthetic prior charge')",charge_id,manager[0])
+            one("SELECT webos_ledger.finish_charge(%s,%s,'posted')",charge_id,manager[0])
+            due=one('UPDATE webos_credit.account_lifetime SET paid_through='
+                    'floor(extract(epoch FROM clock_timestamp()))-60 WHERE subject=%s RETURNING paid_through',manager[0])
+            with db.transaction():
+                sql('SET LOCAL ROLE webos_live_renewal')
+                assert one('SELECT webos_credit.process_due(%s,%s)',manager[0],due)=='retiring'
+                assert one('SELECT webos_credit.process_due(%s,%s)',manager[0],due)=='skipped'
+                sql('RESET ROLE')
+            check('Visit-command grants do not capture the entire service book at retirement',not one(
+                'SELECT EXISTS(SELECT FROM webos_teams.retired_project_entry WHERE subject=%s)',manager[0]))
+            swept=purge()
+            assert (swept['removed'],swept['preserved'],swept['deferred'])==(6,1,0),swept
+            sql('SET CONSTRAINTS ALL IMMEDIATE')
+            kept=(fresh,human_done,all_done,recorded,settled,close)
+            check('Only signed visit bases and acceptances, recorded withdrawal history and the addressed edition survive',
+                  revisions(late)==[row[1] for row in kept])
+            for row in kept:
+                binary=one('SELECT webos_files.revision_bytes(%s,%s,%s)',manager[0],*row[:2])
+                assert (sha256(binary).hexdigest(),len(binary))==row[2:4],row
+            checks.append('Pruned temporal spans reproduce every retained accepted edition byte for byte')
+            check('Unused private bytes are removed and the original withdrawal evidence remains',not one(
+                'SELECT EXISTS(SELECT FROM webos_files.content WHERE digest=%s)',sha256(draft_data).hexdigest())
+                and one('SELECT bytes FROM webos_files.content WHERE digest=%s',
+                        sha256(base64.b64decode(reference['files'][evidence['path']])).hexdigest())
+                    ==base64.b64decode(reference['files'][evidence['path']]))
+            check('The unfinished visit loses its unsent book, assignment and target',not revisions(unfinished)
+                  and not one('SELECT EXISTS(SELECT FROM webos_field_service.visit_assignment WHERE id=%s)',no_receipt)
+                  and not one('SELECT EXISTS(SELECT FROM webos_field_service.visit_target WHERE (owner_subject,item)=(%s,%s))',
+                              manager[0],unfinished[0]))
+            check('The private imported withdrawal copy is removed while the owner’s recorded decision remains',not revisions(copied)
+                  and sql('SELECT item,edition,source FROM webos_field_service.charge_withdrawal WHERE subject=%s',
+                          (manager[0],)).fetchall()==[(settled[0],settled[1],'recorded')])
+            check('Cleanup can retry with no additional deletions',purge()==dict(
+                removed=0,directories=0,content=0,preserved=swept['preserved'],deferred=0))
+            with session(worker):
+                view,=assigned()
+                check('The worker can reopen only their signed visit with the exact accepted service day',
+                      view['assignment']==str(human) and view['revision']==view['acceptedRevision']==human_result['acceptedRevision']
+                      and view['date']=='2026-11-04')
+                reject('The visit assignment still cannot open the service book','WF404' if catalog else 'WF409',lambda:opened(route_path,human_done))
+                reject('An unfinished visit cannot be completed after owner retirement','42501',lambda:complete(no_receipt,uuid4(),unfinished))
+                reject('The active Files role cannot inspect raw retired receipts','42501',lambda:sql('TABLE webos_field_service.retired_visit_receipt'))
+            with session(robot):
+                check('A command-only robot can retry its exact accepted receipt after retirement',complete(renewed,robot_key,human_done)==robot_result)
+                reject('The robot cannot change the request ID on a signed retired visit','WF409',
+                       lambda:complete(renewed,uuid4(),human_done))
+                reject('The robot cannot change the base edition on a signed retired visit','WF409',lambda:complete(renewed,robot_key,fresh))
+                reject('The robot cannot browse the retired visit projection','42501',assigned)
+            with session(outsider):
+                check('The unrelated account sees no retired visit',assigned()==[])
+                reject('Knowing the signed identities cannot claim someone else’s receipt','42501',lambda:complete(renewed,robot_key,human_done))
+            with session(manager,ready=False):
+                reject('The owner’s retired session cannot reopen the private home','42501',lambda:one('SELECT webos_files.open_home()'))
+            sql('DELETE FROM webos_teams.member WHERE (business,subject)=(%s,%s)',(team,robot[0]))
+            sql("UPDATE webos_field_service.visit_assignment SET assigned_at=clock_timestamp()-interval '2 minutes',"
+                " expires_at=clock_timestamp()-interval '1 minute' WHERE id=%s",(human,))
+            with session(robot):
+                reject('Grant revocation denies even a previously accepted receipt retry','42501',lambda:complete(renewed,robot_key,human_done))
+            with session(worker):
+                check('The signed visit stops listing when the worker grant expires',assigned()==[])
+            check('Both signed visits survive current grant expiration and revocation',one(
+                'SELECT count(*) FROM webos_field_service.visit_receipt WHERE assignment IN (%s,%s)',human,renewed)==2)
         db.rollback()
     return {'catalog':catalog,'count':len(checks),'checks':checks}
