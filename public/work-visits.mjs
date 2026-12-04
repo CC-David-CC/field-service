@@ -155,8 +155,8 @@ export function installWorkVisits(studio, context, signal) {
       worker.maxLength = 41;
       administration.append(element('h3', 'Manage visits'), field('Business', business), field('Worker account ID', worker),
         button('Add worker to business', async () => {
-          await request('team-member', {business:managedBusiness, worker:worker.value.trim(), active:true});
-          status.textContent = 'Worker membership confirmed.';
+          const membership=await request('team-member', {business:managedBusiness, worker:worker.value.trim(), active:true});
+          status.textContent = membership.invited ? 'Invitation sent. The worker can accept in My businesses.' : 'Worker membership confirmed.';
         }), button('Remove worker from business', async () => {
           const member = worker.value.trim();
           const prompt = element('p', 'Remove this worker and their visit assignments?');
