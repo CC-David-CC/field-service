@@ -1,6 +1,6 @@
 # Field Service for WebOS
 
-Create jobs, schedule visits, record work completed, and manage quotes, invoices, and attachments. Launch **Office → Field Service**.
+Create jobs, schedule visits, record work completed, and manage quotes, invoices, and attachments. Launch **Management → Field Service**.
 
 Signed in, save jobs in Field Service and reopen them from **Open**. Use **Download** for an editable `.fieldservice` backup and **Open from My files** for an existing file. Anon projects last for the current guest session. Print quotes or invoices and record payments manually.
 

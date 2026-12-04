@@ -6,7 +6,7 @@ The .fieldservice file contains a versioned upstream backup, job visits, client 
 
 ## Physical phone replay
 
-1. Open Office → Field Service, create a test client and use Create → Job on the client's page. Give the job a title and date, then save. In Visits mark the scheduled visit done. Add a local inspection document.
+1. Open Management → Field Service, create a test client and use Create → Job on the client's page. Give the job a title and date, then save. In Visits mark the scheduled visit done. Add a local inspection document.
 2. Save and close the project. Sign in again and use Open in Field Service. Check the visit date, accepted completion and attached file. Edit the instructions, save and reopen, then download the editable project.
 3. Open the same managed project in two signed-in sessions. Save different instructions in one session, then try saving from the older session. Use Save as to preserve the older draft when the app reports the conflict.
 4. In Anon create another client and save the temporary project. Reopen it from My files in the same tab, then confirm a fresh guest session has its own empty Files.
