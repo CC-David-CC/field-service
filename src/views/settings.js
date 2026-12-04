@@ -23,7 +23,6 @@ import { downloadText } from '../core/csv.js';
 import { newId } from '../core/ids.js';
 import { deleteAttachments } from '../files.js';
 
-const REPO_URL = 'https://github.com/CC-David-CC/field-service';
 
 const SECTIONS = [
   { id: 'business', label: 'Business', icon: 'building' },
@@ -639,7 +638,6 @@ function aboutSection() {
       h('div.row', h('img', { src: './icons/icon-192.png', alt: '', width: 48, height: 48, style: { borderRadius: '12px' } }), h('div', h('div', { style: { fontWeight: '700', fontSize: '16px' } }, 'Field Service'), h('div.subtle', 'Early alpha'))),
       h('p.muted', 'Free and open-source field service management, part of the Everything project. Runs in the browser and saves in WebOS My files.'),
       h('div.notice.warning', icon('warning'), h('span', 'This app is in early development. Features may change and data could be lost, so keep backups and do not rely on it for real business records yet.')),
-      h('div.row', { style: { flexWrap: 'wrap' } }, h('a.btn', { href: REPO_URL, target: '_blank', rel: 'noopener noreferrer' }, icon('github', 16), 'Source code on GitHub')),
     ),
   );
 }
