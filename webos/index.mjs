@@ -27,8 +27,8 @@ export function mount(host) {
     const equipment = installEquipmentService(view, context, controller.signal, false);
     const {installWarrantyCallbacks} = await import('./warranty-callbacks.mjs');
     const warranty = installWarrantyCallbacks(view, context, controller.signal, 'field');
-    const [{installWorkVisits},{installFirstClientVisits}] = await Promise.all([
-      import('./native/work-visits.mjs'),import('./native/first-client-visits.mjs'),
+    const [{installWorkVisits},{installFirstClientVisits},{installWorkQuotes}] = await Promise.all([
+      import('./native/work-visits.mjs'),import('./native/first-client-visits.mjs'),import('./native/work-quotes.mjs'),
     ]);
     if (!context.valid() || controller.signal.aborted) return;
     let restoration;
@@ -45,6 +45,7 @@ export function mount(host) {
       };
     }
     installFirstClientVisits(view,context,controller.signal);
+    installWorkQuotes(view,host,context,controller.signal);
     installWorkVisits(view, context, controller.signal, {vacancy,restoration,equipment,warranty,metering,publicWorks});
   }).catch(error => {
     if (!controller.signal.aborted && ![403,404].includes(error.status)) console.warn('Field Service team controls unavailable.', error.message);

@@ -1,0 +1,420 @@
+BEGIN;
+
+CREATE TABLE webos_field_service.work_quote (
+    id uuid PRIMARY KEY, business uuid NOT NULL REFERENCES webos_business.workspace,
+    manager text NOT NULL REFERENCES webos_identity.subject,
+    payer text NOT NULL REFERENCES webos_identity.subject,
+    vendor text NOT NULL REFERENCES webos_identity.subject,
+    assignment uuid NOT NULL UNIQUE REFERENCES webos_field_service.visit_assignment,
+    visit_source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    property_source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    property_book text NOT NULL, property_key text NOT NULL, site jsonb NOT NULL,
+    title text NOT NULL, service_day date NOT NULL, zone text NOT NULL, currency text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    CHECK(vendor<>payer)
+);
+CREATE TABLE webos_field_service.work_offer (
+    id uuid PRIMARY KEY, quote uuid NOT NULL REFERENCES webos_field_service.work_quote,
+    kind text NOT NULL CHECK(kind IN ('base','extra')), title text NOT NULL, scope text NOT NULL,
+    amount bigint NOT NULL CHECK(amount>0), digest text NOT NULL CHECK(digest~'^[a-f0-9]{64}$'),
+    source bigint REFERENCES webos_exchange.file_revision,
+    contract text, document text, pdf_digest text,
+    offered_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    CHECK((kind='base' AND num_nonnulls(source,contract,document,pdf_digest)=4) OR
+          (kind='extra' AND num_nonnulls(source,contract,document,pdf_digest)=0))
+);
+CREATE INDEX work_offer_case ON webos_field_service.work_offer(quote,offered_at,id);
+CREATE TABLE webos_field_service.work_reply (
+    offer uuid PRIMARY KEY REFERENCES webos_field_service.work_offer,
+    request_id uuid NOT NULL UNIQUE, actor text NOT NULL REFERENCES webos_identity.subject,
+    signed_name text NOT NULL, accepted boolean NOT NULL, signed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_field_service.work_bill (
+    quote uuid PRIMARY KEY REFERENCES webos_field_service.work_quote,
+    owner_subject text NOT NULL REFERENCES webos_identity.subject,
+    book uuid NOT NULL, invoice text NOT NULL, number text NOT NULL,
+    client text NOT NULL, lines jsonb NOT NULL, total bigint NOT NULL CHECK(total>0),
+    draft bigint UNIQUE NOT NULL REFERENCES webos_exchange.file_revision,
+    issued bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    UNIQUE(owner_subject,book,invoice)
+);
+ALTER TABLE webos_field_service.work_quote ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_field_service.work_offer ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_field_service.work_reply ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_field_service.work_bill ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_field_service.work_quote_roles(q webos_field_service.work_quote,who text) RETURNS text[]
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT array_remove(ARRAY[
+       CASE WHEN q.manager=who AND webos_field_service.start_client_permission(q.business,q.business,who,'manage') THEN 'manager' END,
+       CASE WHEN q.payer=who AND webos_field_service.start_client_permission(q.business,q.business,who,'pay') THEN 'payer' END,
+       CASE WHEN q.vendor=who AND (webos_business.allowed(q.business,q.business,who,'work')
+           OR EXISTS(SELECT FROM webos_business.affiliation f WHERE
+              (f.business,f.person,f.relationship)=(q.business,who,'vendor') AND f.until_at IS NULL)) THEN 'vendor' END
+    ],NULL)
+$$;
+
+CREATE FUNCTION webos_field_service.work_quote_access(target uuid,who text,wanted text DEFAULT NULL)
+RETURNS webos_field_service.work_quote LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE q webos_field_service.work_quote; roles text[];
+BEGIN
+    SELECT * INTO q FROM webos_field_service.work_quote WHERE id=target;
+    roles:=webos_field_service.work_quote_roles(q,who);
+    IF q.id IS NULL OR cardinality(roles)=0 OR (wanted IS NOT NULL AND NOT wanted=ANY(roles)) THEN
+        RAISE EXCEPTION 'Work quote unavailable to this account' USING ERRCODE='42501';
+    END IF;
+    RETURN q;
+END $$;
+
+CREATE FUNCTION webos_field_service.work_quote_base_ready(target uuid) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT EXISTS(SELECT FROM webos_field_service.work_offer o JOIN webos_field_service.work_reply d ON d.offer=o.id
+      WHERE o.quote=target AND o.kind='base' AND d.accepted)
+$$;
+
+CREATE FUNCTION webos_field_service.work_quote_open_visit(q webos_field_service.work_quote,onsite boolean) RETURNS void
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+BEGIN
+    IF NOT EXISTS(SELECT FROM webos_field_service.visit_assignment a WHERE a.id=q.assignment AND a.revoked_at IS NULL
+      AND a.expires_at>clock_timestamp() AND NOT EXISTS(SELECT FROM webos_field_service.visit_receipt r WHERE r.assignment=a.id))
+      OR (onsite AND (clock_timestamp() AT TIME ZONE q.zone)::date<>q.service_day) THEN
+        RAISE EXCEPTION 'An active assigned visit is required' USING ERRCODE='WF409';
+    END IF;
+END $$;
+
+CREATE FUNCTION webos_field_service.work_quote_jobs(owner_id text,item_id uuid,edition bigint)
+RETURNS TABLE(branch text,job text,property text,zone text,currency text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT b.branch,j->>'id',j->>'propertyId',coalesce(b.profile->>'zone','UTC'),
+      coalesce(b.book#>>'{backup,settings,currency}','USD')
+    FROM webos_field_service.branches(webos_field_service.read_fields(owner_id,item_id,edition)) b
+    CROSS JOIN LATERAL jsonb_array_elements(b.book#>'{backup,collections,jobs}') j
+$$;
+
+CREATE FUNCTION webos_field_service.work_quote_options(team uuid,field_id uuid,field_revision text,
+    property_id uuid,property_revision text) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('read'); f webos_field_service.active_project;
+    site webos_files.current_app_project;
+BEGIN
+    f:=webos_field_service.project_for_manager(team,NULL,field_id,field_revision);
+    site:=webos_field_service.start_client_source(who,team,property_id,property_revision,'property-management/1-json-1');
+    RETURN jsonb_build_object('assignments',(SELECT coalesce(jsonb_agg(jsonb_build_object(
+        'id',a.id,'title',v.title,'date',v.scheduled,'vendor',vendor.username,'currency',j.currency,
+        'sites',(SELECT coalesce(jsonb_agg(jsonb_build_object('book',s.book,'property',s.property,'name',s.details->>'name')),'[]')
+                 FROM webos_field_service.start_client_sites(site.subject,site.id,site.ordinal) s WHERE s.property=j.property)
+        ) ORDER BY v.scheduled,v.title),'[]')
+      FROM webos_field_service.visit_assignment a JOIN webos_field_service.visit_target t ON t.id=a.target
+      JOIN webos_identity.account vendor ON vendor.subject=a.worker AND NOT vendor.disabled
+      JOIN webos_field_service.work_quote_jobs(f.subject,f.id,f.ordinal) j ON (j.branch,j.job)=(t.branch,t.job)
+      JOIN webos_field_service.saved_visits(webos_field_service.read_fields(f.subject,f.id,f.ordinal)) v
+        ON (v.branch,v.job,v.visit,v.schedule_digest)=(t.branch,t.job,t.visit,a.schedule_digest)
+      WHERE (a.business,t.owner_subject,t.item)=(team,f.subject,f.id)
+        AND a.revoked_at IS NULL AND a.expires_at>clock_timestamp() AND v.ready
+        AND NOT EXISTS(SELECT FROM webos_field_service.work_quote q WHERE q.assignment=a.id)),
+      'payers',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+      FROM webos_identity.account a WHERE NOT a.disabled
+        AND webos_field_service.start_client_permission(team,team,a.subject,'pay')
+        AND webos_files.app_available_to('field-service',a.subject)));
+END $$;
+
+CREATE FUNCTION webos_field_service.work_quote_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('read');
+BEGIN
+    RETURN jsonb_build_object(
+      'businesses',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'name',b.name) ORDER BY b.name),'[]')
+          FROM webos_teams.business b JOIN webos_teams.member m ON m.business=b.id
+          WHERE m.subject=who AND m.role='manager'),
+      'quotes',(SELECT coalesce(jsonb_agg(to_jsonb(o)),'[]') FROM (
+          SELECT id,title,site->>'name' AS site FROM webos_field_service.work_quote q
+          WHERE who IN (q.payer,q.vendor,q.manager) AND cardinality(webos_field_service.work_quote_roles(q,who))>0
+          ORDER BY q.created_at DESC,q.id DESC LIMIT 200) o));
+END $$;
+
+CREATE FUNCTION webos_field_service.work_quote_details(target uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('read'); q webos_field_service.work_quote;
+BEGIN
+    q:=webos_field_service.work_quote_access(target,who);
+    RETURN jsonb_build_object('id',q.id,'title',q.title,'roles',webos_field_service.work_quote_roles(q,who),
+        'site',q.site,'day',q.service_day,'currency',q.currency,
+        'vendor',(SELECT username FROM webos_identity.account WHERE subject=q.vendor),
+        'payer',(SELECT username FROM webos_identity.account WHERE subject=q.payer),
+        'visitSource',(SELECT token FROM webos_exchange.revision_info WHERE revision=q.visit_source),
+        'propertySource',(SELECT token FROM webos_exchange.revision_info WHERE revision=q.property_source),
+        'completion',(SELECT f.token FROM webos_field_service.visit_receipt r JOIN webos_exchange.revision_info f
+                        ON f.revision=r.accepted WHERE r.assignment=q.assignment),
+        'approvedTotal',(SELECT coalesce(sum(o.amount),0)/100.0 FROM webos_field_service.work_offer o
+                        JOIN webos_field_service.work_reply d ON d.offer=o.id WHERE o.quote=q.id AND d.accepted),
+        'baseReady',webos_field_service.work_quote_base_ready(q.id),
+        'offers',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',o.id,'kind',o.kind,'title',o.title,'scope',o.scope,
+              'amount',o.amount/100.0,'digest',o.digest,'pdf',o.pdf_digest,'contractRevision',c.token,
+              'decision',CASE WHEN d.offer IS NOT NULL THEN jsonb_build_object('accepted',d.accepted,'by',d.signed_name,
+                  'at',d.signed_at) END) ORDER BY o.offered_at,o.id),'[]')
+          FROM webos_field_service.work_offer o LEFT JOIN webos_field_service.work_reply d ON d.offer=o.id
+          LEFT JOIN webos_exchange.revision_info c ON c.revision=o.source WHERE o.quote=q.id),
+        'invoice',(SELECT jsonb_build_object('number',b.number,'amount',b.total/100.0,'lines',b.lines,
+              'book',b.book,'id',b.invoice,'draft',draft.token,'issued',issued.token)
+          FROM webos_field_service.work_bill b JOIN webos_exchange.revision_info draft ON draft.revision=b.draft
+          LEFT JOIN webos_exchange.revision_info issued ON issued.revision=b.issued WHERE b.quote=q.id));
+END $$;
+
+CREATE FUNCTION webos_field_service.work_quote_start(target uuid,team uuid,field_id uuid,field_revision text,
+    property_id uuid,property_revision text,assignment_id uuid,book_key text,property_key_value text,payer_id text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('replace'); f webos_field_service.active_project;
+    site webos_files.current_app_project; a webos_field_service.visit_assignment; context record; details jsonb;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF EXISTS(SELECT FROM webos_field_service.work_quote WHERE id=target) THEN
+        IF NOT EXISTS(SELECT FROM webos_field_service.work_quote q
+            JOIN webos_exchange.revision_info v ON v.revision=q.visit_source JOIN webos_exchange.revision_info p ON p.revision=q.property_source
+            WHERE q.id=target AND (q.manager,q.business,q.assignment,q.payer,q.property_book,q.property_key,v.id,v.token,p.id,p.token)
+            =(who,team,assignment_id,payer_id,book_key,property_key_value,field_id,field_revision,property_id,property_revision)) THEN
+            RAISE EXCEPTION 'This request already refers to another work quote' USING ERRCODE='WF409'; END IF;
+        RETURN webos_field_service.work_quote_details(target);
+    END IF;
+    f:=webos_field_service.project_for_manager(team,NULL,field_id,field_revision);
+    site:=webos_field_service.start_client_source(who,team,property_id,property_revision,'property-management/1-json-1');
+    SELECT * INTO a FROM webos_field_service.visit_assignment WHERE id=assignment_id AND business=team
+        AND revoked_at IS NULL AND expires_at>clock_timestamp();
+    SELECT v.title,v.scheduled,j.property,j.zone,j.currency INTO context
+    FROM webos_field_service.visit_target t
+    JOIN webos_field_service.saved_visits(webos_field_service.read_fields(f.subject,f.id,f.ordinal)) v
+      ON (v.branch,v.job,v.visit,v.schedule_digest)=(t.branch,t.job,t.visit,a.schedule_digest)
+    JOIN webos_field_service.work_quote_jobs(f.subject,f.id,f.ordinal) j ON (j.branch,j.job)=(t.branch,t.job)
+    WHERE (t.id,t.owner_subject,t.item)=(a.target,f.subject,f.id) AND v.ready;
+    IF context.title IS NULL OR context.property IS DISTINCT FROM property_key_value THEN
+        RAISE EXCEPTION 'Choose the assigned visit and its saved property' USING ERRCODE='WF409'; END IF;
+    SELECT s.details INTO details FROM webos_field_service.start_client_sites(site.subject,site.id,site.ordinal) s
+      WHERE (s.book,s.property)=(book_key,property_key_value);
+    IF details IS NULL OR (payer_id=a.worker) OR NOT webos_field_service.start_client_permission(team,team,payer_id,'pay')
+       OR NOT webos_files.app_available_to('field-service',payer_id) THEN
+        RAISE EXCEPTION 'Choose the property and an authorized separate payer' USING ERRCODE='42501'; END IF;
+    INSERT INTO webos_field_service.work_quote(id,business,manager,payer,vendor,assignment,visit_source,property_source,
+        property_book,property_key,site,title,service_day,zone,currency)
+      VALUES(target,team,who,payer_id,a.worker,a.id,webos_exchange.reference(f.subject,f.id,f.ordinal),
+        webos_exchange.reference(site.subject,site.id,site.ordinal),book_key,property_key_value,details,context.title,
+        context.scheduled::date,context.zone,context.currency);
+    RETURN webos_field_service.work_quote_details(target);
+END $$;
+
+CREATE FUNCTION webos_field_service.work_quote_contracts(f webos_files.current_app_project,q webos_field_service.work_quote)
+RETURNS TABLE(contract text,document text,digest text,title text,name text,amount numeric,scope text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT x.contract,x.document,x.digest,c.title,x.details->>'name',c.amount,c.attrs->>'notes'
+    FROM webos_field_service.start_client_documents(f) x
+    JOIN webos_contracts.book b ON (b.owner_subject,b.item,b.ordinal)=(f.subject,f.id,f.ordinal)
+    JOIN webos_contracts.contract c ON c.book=b.book AND c.id=x.contract
+    WHERE c.currency=q.currency AND c.amount>0 AND coalesce(c.billing,'one-time')='one-time'
+       AND coalesce(nullif(c.starts,'')::date,q.service_day)<=q.service_day
+       AND coalesce(nullif(c.ends,'')::date,q.service_day)>=q.service_day
+       AND nullif(btrim(c.attrs->>'notes'),'') IS NOT NULL
+$$;
+
+CREATE FUNCTION webos_field_service.work_quote_contract_options(target uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('read'); q webos_field_service.work_quote;
+BEGIN
+    q:=webos_field_service.work_quote_access(target,who,'vendor');
+    RETURN (SELECT coalesce(jsonb_agg(to_jsonb(c) ORDER BY c.title,c.name),'[]')
+        FROM webos_field_service.work_quote_contracts(
+          webos_field_service.start_client_source(who,q.business,project_id,expected,'contracts/1-json-1'),q) c);
+END $$;
+
+CREATE FUNCTION webos_field_service.work_quote_offer(target uuid,quote_id uuid,project_id uuid,expected text,
+    contract_id text,document_id text,proof text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('replace'); q webos_field_service.work_quote;
+    f webos_files.current_app_project; c record; orig bigint; units bigint; digest_value text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    q:=webos_field_service.work_quote_access(quote_id,who,'vendor');
+    IF EXISTS(SELECT FROM webos_field_service.work_offer o WHERE o.id=target) THEN
+        IF NOT EXISTS(SELECT FROM webos_field_service.work_offer o JOIN webos_exchange.revision_info d ON d.revision=o.source
+            WHERE o.id=target AND (o.quote,o.contract,o.document,o.pdf_digest,d.id,d.token)
+            =(q.id,contract_id,document_id,proof,project_id,expected)) THEN
+            RAISE EXCEPTION 'This request already refers to another quote edition' USING ERRCODE='WF409'; END IF;
+        RETURN webos_field_service.work_quote_details(q.id);
+    END IF;
+    PERFORM webos_field_service.work_quote_open_visit(q,false);
+    IF EXISTS(SELECT FROM webos_field_service.work_offer o LEFT JOIN webos_field_service.work_reply r ON r.offer=o.id
+          WHERE o.quote=q.id AND o.kind='base' AND r.accepted IS DISTINCT FROM false) THEN
+        RAISE EXCEPTION 'This visit has a pending or agreed base quote' USING ERRCODE='WF409'; END IF;
+    f:=webos_field_service.start_client_source(who,q.business,project_id,expected,'contracts/1-json-1');
+    SELECT * INTO c FROM webos_field_service.work_quote_contracts(f,q) d WHERE (d.contract,d.document,d.digest)
+      =(contract_id,document_id,proof);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose the same priced service agreement and PDF' USING ERRCODE='WF409'; END IF;
+    orig:=webos_exchange.reference(f.subject,f.id,f.ordinal);
+    units:=webos_invoice.minor_units(to_jsonb(c.amount),q.currency);
+    digest_value:=encode(sha256(convert_to(jsonb_build_array(q.id,target,q.assignment,c.title,c.scope,q.currency,units,
+                         orig,c.contract,c.document,c.digest)::text,'UTF8')),'hex');
+    INSERT INTO webos_field_service.work_offer(id,quote,kind,title,scope,amount,digest,source,contract,document,pdf_digest)
+       VALUES(target,q.id,'base',c.title,c.scope,units,digest_value,orig,c.contract,c.document,c.digest);
+    RETURN webos_field_service.work_quote_details(q.id);
+END $$;
+
+CREATE FUNCTION webos_field_service.work_quote_extra(target uuid,quote_id uuid,title_value text,scope_value text,value numeric)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('replace'); q webos_field_service.work_quote;
+    units bigint; digest_value text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    q:=webos_field_service.work_quote_access(quote_id,who,'vendor');
+    units:=webos_invoice.minor_units(to_jsonb(value),q.currency);
+    IF EXISTS(SELECT FROM webos_field_service.work_offer o WHERE o.id=target) THEN
+        IF NOT EXISTS(SELECT FROM webos_field_service.work_offer o WHERE o.id=target AND o.kind='extra'
+          AND (o.quote,o.title,o.scope,o.amount)=(q.id,title_value,scope_value,units)) THEN
+            RAISE EXCEPTION 'This request already refers to another extra' USING ERRCODE='WF409'; END IF;
+        RETURN webos_field_service.work_quote_details(q.id);
+    END IF;
+    PERFORM webos_field_service.work_quote_open_visit(q,true);
+    IF NOT webos_field_service.work_quote_base_ready(q.id) THEN
+        RAISE EXCEPTION 'The payer must sign the base quote first' USING ERRCODE='WF409'; END IF;
+    digest_value:=encode(sha256(convert_to(jsonb_build_array(q.id,target,q.assignment,title_value,scope_value,
+        q.currency,units)::text,'UTF8')),'hex');
+    INSERT INTO webos_field_service.work_offer(id,quote,kind,title,scope,amount,digest)
+      VALUES(target,q.id,'extra',title_value,scope_value,units,digest_value);
+    RETURN webos_field_service.work_quote_details(q.id);
+END $$;
+
+CREATE FUNCTION webos_field_service.work_quote_pdf(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('read'); o webos_field_service.work_offer; payload jsonb;
+BEGIN
+    SELECT * INTO o FROM webos_field_service.work_offer WHERE id=wanted AND kind='base';
+    PERFORM webos_field_service.work_quote_access(o.quote,who);
+    SELECT jsonb_build_object('name',split_part(a.path,'/',4),'sha256',o.pdf_digest,'data',encode(c.bytes,'base64'))
+        INTO payload FROM webos_exchange.file_revision f
+    JOIN webos_contracts.book b ON (b.owner_subject,b.item,b.ordinal)=(f.owner_subject,f.item,f.ordinal)
+    JOIN webos_contracts.attachment a ON (a.book,a.contract,a.id,a.digest)=(b.book,o.contract,o.document,o.pdf_digest)
+    JOIN webos_files.content c ON c.digest=a.digest WHERE f.revision=o.source;
+    IF payload IS NULL THEN RAISE EXCEPTION 'The original agreement PDF is unavailable' USING ERRCODE='WF404'; END IF;
+    RETURN payload;
+END $$;
+
+CREATE FUNCTION webos_field_service.work_quote_decide(wanted uuid,target uuid,proof text,accepted_value boolean)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('replace'); q webos_field_service.work_quote;
+    o webos_field_service.work_offer; prior webos_field_service.work_reply; payer_name text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO o FROM webos_field_service.work_offer WHERE id=wanted;
+    q:=webos_field_service.work_quote_access(o.quote,who,'payer');
+    IF o.digest IS DISTINCT FROM proof THEN RAISE EXCEPTION 'Review this exact quote and amount' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO prior FROM webos_field_service.work_reply WHERE offer=o.id;
+    IF FOUND THEN
+        IF (prior.actor,prior.accepted) IS DISTINCT FROM (who,accepted_value) THEN
+            RAISE EXCEPTION 'The payer has already signed a decision' USING ERRCODE='WF409'; END IF;
+        RETURN webos_field_service.work_quote_details(q.id);
+    END IF;
+    IF o.kind='base' THEN PERFORM webos_field_service.work_quote_open_visit(q,false); END IF;
+    SELECT username INTO STRICT payer_name FROM webos_identity.account WHERE subject=who;
+    INSERT INTO webos_field_service.work_reply(offer,request_id,actor,signed_name,accepted)
+        VALUES(o.id,target,who,payer_name,accepted_value);
+    RETURN webos_field_service.work_quote_details(q.id);
+END $$;
+
+CREATE FUNCTION webos_field_service.work_quote_invoice_lines(target uuid) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(jsonb_agg(jsonb_build_object('id','work-'||o.id,'name',o.title,'qty',1,'rate',o.amount/100.0,
+        'unit','work','details',o.scope||E'\nApproved by '||r.signed_name||' on '||(r.signed_at AT TIME ZONE 'UTC')::date
+          ||' UTC · Approval '||o.id) ORDER BY (o.kind='base') DESC,o.offered_at,o.id),'[]')
+    FROM webos_field_service.work_offer o JOIN webos_field_service.work_reply r ON r.offer=o.id
+    WHERE o.quote=target AND r.accepted
+$$;
+
+CREATE FUNCTION webos_field_service.work_quote_draft(target uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('replace'); q webos_field_service.work_quote;
+    f webos_files.current_app_project; prior webos_field_service.work_bill; doc jsonb; inv jsonb; lines jsonb; saved record;
+    total_value numeric; job_day date; client_name text; client_key text; path text[];
+    inv_id text:='work-'||target; inv_number text:='FV-'||upper(left(replace(target::text,'-',''),12));
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    q:=webos_field_service.work_quote_access(target,who,'vendor');
+    SELECT * INTO prior FROM webos_field_service.work_bill b WHERE b.quote=q.id;
+    IF FOUND THEN
+        IF prior.book<>project_id THEN RAISE EXCEPTION 'This work has an invoice in another book' USING ERRCODE='WF409'; END IF;
+        RETURN webos_field_service.work_quote_details(q.id);
+    END IF;
+    IF NOT webos_field_service.work_quote_base_ready(q.id) OR NOT EXISTS(
+          SELECT FROM webos_field_service.visit_receipt r WHERE r.assignment=q.assignment)
+       OR EXISTS(SELECT FROM webos_field_service.work_offer o LEFT JOIN webos_field_service.work_reply r ON r.offer=o.id
+                  WHERE o.quote=q.id AND r.offer IS NULL) THEN
+        RAISE EXCEPTION 'Complete the assigned visit and finish the payer decisions first' USING ERRCODE='WF409'; END IF;
+    f:=webos_field_service.start_client_source(who,q.business,project_id,expected,'invoicing/1-json-1');
+    doc:=webos_invoice.read_native(f.subject,f.id,f.ordinal);
+    lines:=webos_field_service.work_quote_invoice_lines(q.id);
+    SELECT sum(o.amount) INTO total_value FROM webos_field_service.work_offer o JOIN webos_field_service.work_reply r
+        ON r.offer=o.id WHERE o.quote=q.id AND r.accepted;
+    job_day:=(clock_timestamp() AT TIME ZONE q.zone)::date;
+    SELECT name INTO STRICT client_name FROM webos_teams.business WHERE id=q.business;
+    client_key:='work-client-'||q.business;
+    IF NOT EXISTS(SELECT FROM jsonb_array_elements(doc#>'{backup,clients}') c WHERE c->>'id'=client_key) THEN
+        doc:=jsonb_set(doc,'{backup,clients}',(doc#>'{backup,clients}')||jsonb_build_array(
+            jsonb_build_object('id',client_key,'name',client_name,'currency',q.currency)));
+    ELSIF EXISTS(SELECT FROM jsonb_array_elements(doc#>'{backup,clients}') c WHERE c->>'id'=client_key
+        AND (c->>'deletedAt' IS NOT NULL OR c->>'name' IS DISTINCT FROM client_name)) THEN
+        RAISE EXCEPTION 'Restore the original billing contact for this property business' USING ERRCODE='WF409'; END IF;
+    IF EXISTS(SELECT FROM webos_invoice.documents(doc) d WHERE d.body->>'number'=inv_number OR d.body->>'id'=inv_id) THEN
+        RAISE EXCEPTION 'This invoice book already uses the work quote number' USING ERRCODE='WF409'; END IF;
+    inv:=jsonb_build_object('id',inv_id,'kind','invoice','status','draft','number',inv_number,'clientId',client_key,
+        'currency',q.currency,'issueDate',job_day,'dueDate',job_day+14,'reference','Field work '||q.id,
+        'notes','Service on '||q.service_day||' · '||(q.site->>'name')||' · '||(q.site->>'addressText'),
+        'items',lines,'taxes','[]'::jsonb,'taxInclusive',false,'discountType','none','discountValue',0,'payments','[]'::jsonb);
+    IF (SELECT total FROM webos_invoice.amounts(inv)) IS DISTINCT FROM total_value THEN
+        RAISE EXCEPTION 'Invoice total differs from approved work' USING ERRCODE='WF409'; END IF;
+    path:=ARRAY['backup','docs',extract(year FROM job_day)::integer::text];
+    doc:=jsonb_set(doc,path,coalesce(doc#>path,'[]')||jsonb_build_array(inv));
+    SELECT * INTO STRICT saved FROM webos_invoice.save_project(f.id,f.title,expected,convert_to(doc::text,'UTF8'));
+    INSERT INTO webos_field_service.work_bill(quote,owner_subject,book,invoice,number,client,lines,total,draft)
+      VALUES(q.id,who,f.id,inv_id,inv_number,client_key,lines,total_value,
+        webos_exchange.reference(who,f.id,split_part(saved.revision,'.',2)::bigint));
+    RETURN webos_field_service.work_quote_details(q.id);
+END $$;
+
+CREATE FUNCTION webos_field_service.work_quote_protect_invoice() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE b webos_field_service.work_bill; q webos_field_service.work_quote; doc jsonb; bill jsonb; items jsonb; state text;
+BEGIN
+    FOR b IN SELECT * FROM webos_field_service.work_bill i WHERE (i.owner_subject,i.book)=(NEW.subject,NEW.id) LOOP
+        IF doc IS NULL THEN doc:=webos_invoice.read_native(NEW.subject,NEW.id,NEW.ordinal); END IF;
+        SELECT * INTO STRICT q FROM webos_field_service.work_quote WHERE id=b.quote;
+        SELECT d.body INTO bill FROM webos_invoice.documents(doc) d WHERE d.body->>'id'=b.invoice;
+        state:=bill->>'status';
+        SELECT jsonb_agg(jsonb_build_object('id',i->>'id','name',i->>'name','qty',(i->>'qty')::numeric,'rate',(i->>'rate')::numeric,
+            'unit',i->>'unit','details',i->>'details') ORDER BY n)
+          INTO items FROM jsonb_array_elements(bill->'items') WITH ORDINALITY a(i,n);
+        IF (bill->>'kind',bill->>'number',bill->>'clientId',bill->>'currency',bill->>'reference',items)
+           IS DISTINCT FROM ('invoice',b.number,b.client,q.currency,'Field work '||q.id,b.lines)
+           OR (SELECT total FROM webos_invoice.amounts(bill)) IS DISTINCT FROM b.total
+           OR bill->>'deletedAt' IS NOT NULL OR state NOT IN ('draft','sent')
+           OR (b.issued IS NOT NULL AND state<>'sent') THEN
+            RAISE EXCEPTION 'Preserve the approved work lines and signed amounts on this invoice' USING ERRCODE='WF409'; END IF;
+        IF state='sent' AND b.issued IS NULL THEN
+            UPDATE webos_field_service.work_bill SET issued=webos_exchange.reference(NEW.subject,NEW.id,NEW.ordinal) WHERE quote=b.quote;
+        END IF;
+    END LOOP;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER work_quote_protect_invoice AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='invoicing/1-json-1') EXECUTE FUNCTION webos_field_service.work_quote_protect_invoice();
+
+REVOKE ALL ON webos_field_service.work_quote,webos_field_service.work_offer,webos_field_service.work_reply,webos_field_service.work_bill FROM PUBLIC;
+REVOKE ALL ON FUNCTION webos_field_service.work_quote_roles(webos_field_service.work_quote,text),
+    webos_field_service.work_quote_access(uuid,text,text),webos_field_service.work_quote_base_ready(uuid),
+    webos_field_service.work_quote_open_visit(webos_field_service.work_quote,boolean),webos_field_service.work_quote_jobs(text,uuid,bigint),
+    webos_field_service.work_quote_options(uuid,uuid,text,uuid,text),webos_field_service.work_quote_list(),
+    webos_field_service.work_quote_details(uuid),webos_field_service.work_quote_start(uuid,uuid,uuid,text,uuid,text,uuid,text,text,text),
+    webos_field_service.work_quote_contracts(webos_files.current_app_project,webos_field_service.work_quote),
+    webos_field_service.work_quote_contract_options(uuid,uuid,text),webos_field_service.work_quote_offer(uuid,uuid,uuid,text,text,text,text),
+    webos_field_service.work_quote_extra(uuid,uuid,text,text,numeric),webos_field_service.work_quote_pdf(uuid),
+    webos_field_service.work_quote_decide(uuid,uuid,text,boolean),webos_field_service.work_quote_invoice_lines(uuid),
+    webos_field_service.work_quote_draft(uuid,uuid,text),webos_field_service.work_quote_protect_invoice() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_field_service.work_quote_options(uuid,uuid,text,uuid,text),webos_field_service.work_quote_list(),
+    webos_field_service.work_quote_details(uuid),webos_field_service.work_quote_start(uuid,uuid,uuid,text,uuid,text,uuid,text,text,text),
+    webos_field_service.work_quote_contract_options(uuid,uuid,text),webos_field_service.work_quote_offer(uuid,uuid,uuid,text,text,text,text),
+    webos_field_service.work_quote_extra(uuid,uuid,text,text,numeric),webos_field_service.work_quote_pdf(uuid),
+    webos_field_service.work_quote_decide(uuid,uuid,text,boolean),webos_field_service.work_quote_draft(uuid,uuid,text) TO :"files_role";
+COMMIT;

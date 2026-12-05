@@ -1,6 +1,7 @@
 """Signed Field Service commands use existing WebOS businesses and project grants."""
 
 import base64
+from decimal import Decimal
 import re
 from uuid import UUID
 
@@ -41,6 +42,20 @@ FIRST_CLIENT_FIELDS = {
                                    'fieldProject','fieldRevision','branch','board','version','shift','instructions'),
 }
 FIRST_CLIENT_WRITES = {'first-client-work-submit','first-client-work-offer','first-client-work-reply','first-client-work-dispatch'}
+WORK_QUOTE_SOURCE = ('business','fieldProject','fieldRevision','propertyProject','propertyRevision')
+WORK_QUOTE_FIELDS = {
+    'work-quote-list': (),
+    'work-quote-details': ('quote',),
+    'work-quote-options': WORK_QUOTE_SOURCE,
+    'work-quote-start': ('target',*WORK_QUOTE_SOURCE,'assignment','book','property','payer'),
+    'work-quote-contract-options': ('quote','project','revision'),
+    'work-quote-offer': ('target','quote','project','revision','contract','document','proof'),
+    'work-quote-extra': ('target','quote','title','scope','amount'),
+    'work-quote-pdf': ('offer',),
+    'work-quote-decide': ('offer','target','proof','accepted'),
+    'work-quote-draft': ('quote','project','revision'),
+}
+WORK_QUOTE_WRITES = {'work-quote-start','work-quote-offer','work-quote-extra','work-quote-decide','work-quote-draft'}
 
 
 def identifier(value):
@@ -186,6 +201,37 @@ def first_client_request(store, principal, request):
         return db.execute(statement,args).fetchone()[0]
 
 
+def work_quote_value(request, field):
+    value = request[field]
+    if field in ('quote','offer','assignment'):
+        return UUID(identifier(value))
+    if field in ('title','scope') and isinstance(value,str) and 1<=len(value.strip())<=(120 if field=='title' else 500):
+        if not re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]',value):
+            return value.strip()
+    if field == 'amount' and isinstance(value,str) and re.fullmatch(r'[0-9]{1,12}([.][0-9]{1,2})?',value):
+        amount = Decimal(value)
+        if amount>0:
+            return amount
+    if field == 'payer' and isinstance(value,str) and value.startswith('user:'):
+        identifier(value[5:])
+        return value
+    if field in ('target','business','fieldProject','propertyProject','project','fieldRevision','propertyRevision',
+                 'revision','book','property','contract','document','proof','accepted'):
+        return first_client_value(request,field)
+    raise Denied('Review the exact work quote and amount')
+
+
+def work_quote_request(store, principal, request):
+    operation = request['operation']
+    fields = WORK_QUOTE_FIELDS[operation]
+    exact(request,('resource','operation',*fields))
+    args = tuple(work_quote_value(request,field) for field in fields)
+    statement = 'SELECT webos_field_service.'+operation.replace('-','_')+'('+','.join('%s' for _ in args)+')'
+    transaction = store.mutation if operation in WORK_QUOTE_WRITES else store.tree
+    with transaction(principal) as db:
+        return db.execute(statement,args).fetchone()[0]
+
+
 def dispatch(store, principal, request):
     app = request.get('resource')
     operation = request.get('operation')
@@ -204,6 +250,8 @@ def dispatch(store, principal, request):
         return credential_request(store,principal,request)
     if operation in FIRST_CLIENT_FIELDS:
         return first_client_request(store,principal,request)
+    if operation in WORK_QUOTE_FIELDS:
+        return work_quote_request(store,principal,request)
     if operation not in VISIT_FIELDS:
         raise Denied('Unknown Field Service command')
     catalog = 'project' in request
