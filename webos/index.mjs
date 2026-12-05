@@ -6,7 +6,7 @@ const projectStore = createAppProjectStore({resource:manifest.id, name:manifest.
 export function mount(host) {
   const view = mountBinaryStudio(host, {
     name:manifest.name, extension:manifest.extension, openExtensions:[manifest.extension],
-    browserSession:true, scopedStorage:true, projectStore,
+    browserSession:true, scopedStorage:true, projectStore, branchApp:manifest.id,
   });
   if (host.session().public.kind !== 'registered') return view;
   const controller = new AbortController();
