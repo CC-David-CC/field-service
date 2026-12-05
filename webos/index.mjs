@@ -15,6 +15,8 @@ export function mount(host) {
   view.ready.then(async () => {
     const context = await host.storage.workspaceFileContext();
     if (!context.valid() || controller.signal.aborted) return;
+    const {installProcurementTenders} = await import('./procurement-tenders.mjs');
+    installProcurementTenders(view,context,controller.signal,manifest.id);
     const {installUtilityMetering} = await import('./utility-metering.mjs');
     const metering = installUtilityMetering(view, context, controller.signal, host, false);
     const {installPublicWorks} = await import('./public-works.mjs');
