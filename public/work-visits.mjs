@@ -20,7 +20,7 @@ function input(name, type = 'text') {
   return node;
 }
 
-export function installWorkVisits(studio, context, signal, vacancy, restoration) {
+export function installWorkVisits(studio, context, signal, {vacancy,restoration,equipment}) {
   const launch = element('button', 'Team visits');
   launch.type = 'button';
   studio.element.querySelector('.binary-studio-tools').append(launch);
@@ -109,13 +109,15 @@ export function installWorkVisits(studio, context, signal, vacancy, restoration)
 
     async function showAssignments() {
       const {visits} = await request('visit-list');
-      const [checks, losses] = await Promise.all([
+      const [checks, losses, service] = await Promise.all([
         vacancy && visits.length ? vacancy.list() : {checks:[]},
         restoration && visits.length ? restoration.list() : {assignments:[]},
+        equipment && visits.length ? equipment.list() : {schedules:[]},
       ]);
       current();
       const inspections = new Set(checks.checks.map(check => check.id));
       const restorationVisits = new Set(losses.assignments);
+      const serviceVisits = new Map(service.schedules.map(plan => [plan.assignment,plan.id]));
       personal.replaceChildren(element('h3', 'My assigned visits'), element('p', 'Your WebOS account ID is ' + context.owner),
         button('Refresh assignments', showAssignments));
       const list = element('ul');
@@ -132,6 +134,11 @@ export function installWorkVisits(studio, context, signal, vacancy, restoration)
           item.append(button('Open restoration', () => {
             dialog.close();
             restoration.open();
+          }));
+        } else if (serviceVisits.has(visit.assignment)) {
+          item.append(button('Open equipment service', () => {
+            dialog.addEventListener('close', () => equipment.open(serviceVisits.get(visit.assignment)), {once:true});
+            dialog.close();
           }));
         } else if (visit.acceptedRevision) item.append(element('p', 'Completed in revision ' + visit.acceptedRevision));
         else {
