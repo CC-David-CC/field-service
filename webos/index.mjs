@@ -15,6 +15,8 @@ export function mount(host) {
   view.ready.then(async () => {
     const context = await host.storage.workspaceFileContext();
     if (!context.valid() || controller.signal.aborted) return;
+    const {installUtilityMetering} = await import('./utility-metering.mjs');
+    const metering = installUtilityMetering(view, context, controller.signal, host, false);
     const {installResidentRepairs} = await import('./resident-repairs.mjs');
     installResidentRepairs(view, context, controller.signal, 'field');
     const {installVacantProperty} = await import('./vacant-property.mjs');
@@ -38,7 +40,7 @@ export function mount(host) {
         open:launchTurnover,
       };
     }
-    installWorkVisits(view, context, controller.signal, {vacancy,restoration,equipment,warranty});
+    installWorkVisits(view, context, controller.signal, {vacancy,restoration,equipment,warranty,metering});
   }).catch(error => {
     if (!controller.signal.aborted && ![403,404].includes(error.status)) console.warn('Field Service team controls unavailable.', error.message);
   });

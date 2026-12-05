@@ -20,7 +20,7 @@ function input(name, type = 'text') {
   return node;
 }
 
-export function installWorkVisits(studio, context, signal, {vacancy,restoration,equipment,warranty}) {
+export function installWorkVisits(studio, context, signal, {vacancy,restoration,equipment,warranty,metering}) {
   const launch = element('button', 'Team visits');
   launch.type = 'button';
   studio.element.querySelector('.binary-studio-tools').append(launch);
@@ -109,17 +109,19 @@ export function installWorkVisits(studio, context, signal, {vacancy,restoration,
 
     async function showAssignments() {
       const {visits} = await request('visit-list');
-      const [checks, losses, service, callbacks] = await Promise.all([
+      const [checks, losses, service, callbacks, readings] = await Promise.all([
         vacancy && visits.length ? vacancy.list() : {checks:[]},
         restoration && visits.length ? restoration.list() : {assignments:[]},
         equipment && visits.length ? equipment.list() : {schedules:[]},
         warranty && visits.length ? warranty.list() : {callbacks:[]},
+        metering && visits.length ? metering.list() : [],
       ]);
       current();
       const inspections = new Set(checks.checks.map(check => check.id));
       const restorationVisits = new Set(losses.assignments);
       const serviceVisits = new Map(service.schedules.map(plan => [plan.assignment,plan.id]));
       const warrantyVisits = new Set(callbacks.callbacks.filter(row => row.technician).map(row => row.id));
+      const meterVisits = new Set(readings.map(row => row.assignment));
       personal.replaceChildren(element('h3', 'My assigned visits'), element('p', 'Your WebOS account ID is ' + context.owner),
         button('Refresh assignments', showAssignments));
       const list = element('ul');
@@ -145,6 +147,11 @@ export function installWorkVisits(studio, context, signal, {vacancy,restoration,
         } else if (warrantyVisits.has(visit.assignment)) {
           item.append(button('Open warranty callback', () => {
             dialog.addEventListener('close', () => warranty.open(visit.assignment), {once:true});
+            dialog.close();
+          }));
+        } else if (meterVisits.has(visit.assignment)) {
+          item.append(button(visit.acceptedRevision ? 'Review signed reading' : 'Open meter reading', () => {
+            dialog.addEventListener('close', () => metering.open(visit.assignment), {once:true});
             dialog.close();
           }));
         } else if (visit.acceptedRevision) item.append(element('p', 'Completed in revision ' + visit.acceptedRevision));

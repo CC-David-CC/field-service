@@ -1,0 +1,32 @@
+BEGIN;
+
+ALTER FUNCTION webos_field_service.can_link_equipment(uuid) RENAME TO can_link_non_meter_equipment;
+CREATE FUNCTION webos_field_service.can_link_equipment(candidate uuid) RETURNS boolean
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+BEGIN
+    IF to_regclass('webos_assets.utility_visit') IS NOT NULL THEN
+        IF EXISTS(SELECT FROM webos_assets.utility_visit v WHERE v.assignment=candidate) THEN RETURN false; END IF;
+    END IF;
+    RETURN webos_field_service.can_link_non_meter_equipment(candidate);
+END $$;
+REVOKE ALL ON FUNCTION webos_field_service.can_link_equipment(uuid) FROM PUBLIC;
+
+ALTER FUNCTION webos_field_service.complete_standalone_visit(uuid,uuid,uuid,text) RENAME TO complete_non_meter_visit;
+REVOKE ALL ON FUNCTION webos_field_service.complete_non_meter_visit(uuid,uuid,uuid,text) FROM :"files_role";
+CREATE FUNCTION webos_field_service.complete_standalone_visit(team uuid,assignment_id uuid,request uuid,expected text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_teams.actor('replace');
+    IF to_regclass('webos_assets.utility_visit') IS NOT NULL THEN
+        IF EXISTS(SELECT FROM webos_assets.utility_visit v JOIN webos_field_service.visit_assignment a ON a.id=v.assignment
+            WHERE (v.assignment,v.worker,a.business)=(assignment_id,who,team)) THEN
+            RAISE EXCEPTION 'Finish the assigned visit in Meter readings' USING ERRCODE='WF409'; END IF;
+    END IF;
+    RETURN webos_field_service.complete_non_meter_visit(team,assignment_id,request,expected);
+END $$;
+REVOKE ALL ON FUNCTION webos_field_service.complete_standalone_visit(uuid,uuid,uuid,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_field_service.complete_standalone_visit(uuid,uuid,uuid,text) TO :"files_role";
+
+COMMIT;
