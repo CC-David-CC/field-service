@@ -217,7 +217,46 @@ export function installWorkVisits(studio, context, signal, {vacancy,restoration,
         administration.append(element('p', 'Save or reopen a Field Service project before assigning visits.'));
         return;
       }
-      const {visits, assignments} = await request('visit-options', target);
+      const [{visits, assignments}, {requirements,scopes}] = await Promise.all([
+        request('visit-options',target),request('credential-options',target),
+      ]);
+      const checks = element('section');
+      checks.setAttribute('aria-label','Credential checks');
+      const keyFor = ({branch,job,visit}) => ({branch,job,visit});
+      function matchingRequirement(visit) {
+        return requirements.find(row => row.branch === visit.branch && row.job === visit.job && row.visit === visit.visit);
+      }
+      async function showCheck(selected) {
+        const result = await request('credential-assess',{...target,...keyFor(selected)});
+        checks.replaceChildren();
+        if (!result) {
+          checks.append(element('p','This visit has no credential requirement.'));
+          return;
+        }
+        checks.append(element('h4',result.name + ' · ' + result.date),element('p','Required credential · ' + result.kind));
+        const candidates = element('ul');
+        for (const person of result.candidates) {
+          const item = element('li',person.name + (person.eligible
+            ? ' · Eligible · ' + person.issue + ' to ' + person.expiry : ' · Ineligible for this date and scope'));
+          if (person.eligible && visits.includes(selected)) {
+            item.append(button('Choose ' + person.name,() => {
+              worker.value = person.id;
+              status.textContent = person.name + ' selected for the visit.';
+            }));
+          }
+          candidates.append(item);
+        }
+        checks.append(candidates);
+        if (result.history.length) {
+          const history = element('ul');
+          for (const receipt of result.history) {
+            history.append(element('li',receipt.person + ' · Eligible on ' + receipt.date + ' · ' +
+              receipt.issued + ' to ' + receipt.expires + ' · Visit revision ' + receipt.revision +
+              (receipt.revoked ? ' · Assignment revoked' : '')));
+          }
+          checks.append(element('h4','Recorded assignment checks'),history);
+        }
+      }
       if (visits.length) {
         const visit = element('select');
         visit.name = 'visit';
@@ -233,6 +272,38 @@ export function installWorkVisits(studio, context, signal, {vacancy,restoration,
           await showManager();
           status.textContent = 'Visit assigned. Business ' + managedBusiness + ' · Assignment ' + result.assignment + '.';
         }));
+        if (scopes.length) {
+          const scope = element('select');
+          scope.required = true;
+          scopes.forEach(row => scope.add(new Option(row.name,row.id)));
+          const kind = input('credential-kind');
+          kind.maxLength = 80;
+          function showRequirement() {
+            const row = matchingRequirement(visits[Number(visit.value)]);
+            kind.value = row?.kind ?? '';
+            scope.value = row?.scope ?? scopes[0].id;
+            checks.replaceChildren();
+          }
+          visit.addEventListener('change',showRequirement,{signal});
+          showRequirement();
+          administration.append(form('Save credential requirement',[field('Credential scope',scope),field('Credential type',kind)],async () => {
+            const selected = visits[Number(visit.value)];
+            const key = keyFor(selected);
+            const values = {...target,...key,scope:scope.value,kind:kind.value.trim().toLowerCase()};
+            const prior = matchingRequirement(selected);
+            if (prior?.scope === values.scope && prior.kind === values.kind) {
+              await showCheck(selected);
+              return;
+            }
+            const retry = JSON.stringify([prior?.id,values]);
+            if (!requestIds.has(retry)) requestIds.set(retry,crypto.randomUUID());
+            const saved = await request('credential-require',{...values,target:requestIds.get(retry)});
+            if (prior) requirements.splice(requirements.indexOf(prior),1);
+            requirements.push({...key,id:saved.id,scope:scope.value,kind:values.kind});
+            await showCheck(selected);
+            status.textContent = 'Credential requirement saved for the scheduled visit.';
+          }),button('Check scheduled visit credentials',() => showCheck(visits[Number(visit.value)])));
+        }
       }
       if (assignments.length) {
         const list = element('ul');
@@ -240,6 +311,7 @@ export function installWorkVisits(studio, context, signal, {vacancy,restoration,
           const state = assignment.acceptedEdition ? 'Completed' : assignment.revoked ? 'Revoked'
             : Date.parse(assignment.expires) <= Date.now() ? 'Expired' : 'Expires ' + assignment.expires;
           const item = element('li', [assignment.job,assignment.visit,assignment.worker,state].join(' · '));
+          if (matchingRequirement(assignment)) item.append(button('Review assignment credential',() => showCheck(assignment)));
           if (!assignment.revoked && !assignment.acceptedEdition) item.append(button('Revoke visit assignment', async () => {
             await request('visit-revoke', {...target, assignment:assignment.id});
             await showManager();
@@ -249,6 +321,7 @@ export function installWorkVisits(studio, context, signal, {vacancy,restoration,
         }
         administration.append(list);
       }
+      administration.append(checks);
     }
 
     void run(async () => { await showAssignments(); await showManager(); });

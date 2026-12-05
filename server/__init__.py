@@ -4,6 +4,9 @@ import base64
 import re
 from uuid import UUID
 
+from aiohttp import web
+from psycopg import Error
+
 from webos_storage.policy import Denied, exact, parts
 from webos_storage.team_projects import dispatch_project
 
@@ -24,6 +27,8 @@ VISIT_FIELDS = {
     'visit-complete': ('business', 'assignment', 'requestId', 'revision'),
 }
 TEAM_COMMANDS = ('team-list', 'team-create', 'team-member')
+CREDENTIAL_COMMANDS = ('credential-options','credential-assess','credential-require')
+VISIT_KEY_FIELDS = ('branch','job','visit')
 
 
 def identifier(value):
@@ -92,6 +97,39 @@ def project_request(store, principal, request):
     return receipt(row)
 
 
+def credential_request(store, principal, request):
+    operation = request['operation']
+    catalog = 'project' in request
+    target_field = 'project' if catalog else 'path'
+    fields = ('resource','operation','business',target_field,'revision')
+    if operation != 'credential-options':
+        fields += VISIT_KEY_FIELDS
+    if operation == 'credential-require':
+        fields += ('target','scope','kind')
+    exact(request,fields)
+    team = identifier(request['business'])
+    edition = revision(request['revision'])
+    if catalog:
+        item = identifier(request['project'])
+        project_revision(item,edition)
+        args = (team,None,item,edition)
+    else:
+        args = (team,list(parts(request['path'])),None,edition)
+    if operation != 'credential-options':
+        args += tuple('@primary' if field == 'branch' and request[field] == '@primary'
+                      else visit_key(request[field]) for field in VISIT_KEY_FIELDS)
+    transaction = store.tree
+    if operation == 'credential-require':
+        kind = request['kind']
+        if not isinstance(kind,str) or not re.fullmatch(r'[a-z0-9][a-z0-9 -]{0,79}',kind.strip().lower()):
+            raise Denied('Enter a credential type')
+        args += (identifier(request['target']),identifier(request['scope']),kind.strip().lower())
+        transaction = store.mutation
+    statement = 'SELECT webos_field_service.' + operation.replace('-','_') + '(' + ','.join('%s' for _ in args) + ')'
+    with transaction(principal) as db:
+        return db.execute(statement,args).fetchone()[0]
+
+
 def dispatch(store, principal, request):
     app = request.get('resource')
     operation = request.get('operation')
@@ -106,6 +144,8 @@ def dispatch(store, principal, request):
         return project_request(store, principal, request)
     if operation in TEAM_COMMANDS:
         return dispatch_project(store, principal, request, app='field-service')
+    if operation in CREDENTIAL_COMMANDS:
+        return credential_request(store,principal,request)
     if operation not in VISIT_FIELDS:
         raise Denied('Unknown Field Service command')
     catalog = 'project' in request
@@ -142,6 +182,11 @@ def dispatch(store, principal, request):
             raise Denied('Expect one to 1440 minutes of access')
         query = ('SELECT webos_field_service.catalog_assign_visit(%s,%s,%s,%s,%s,%s,%s,%s)' if catalog else
                  'SELECT webos_field_service.assign_visit(%s,%s,%s,%s,%s,%s,%s,%s)')
-        assignment, = db.execute(query,
-            (*binding,branch,visit_key(request['job']),visit_key(request['visit']),worker,minutes)).fetchone()
+        try:
+            assignment, = db.execute(query,
+                (*binding,branch,visit_key(request['job']),visit_key(request['visit']),worker,minutes)).fetchone()
+        except Error as error:
+            if error.sqlstate == 'WC422':
+                raise web.HTTPUnprocessableEntity(text=error.diag.message_primary) from error
+            raise
         return {'assignment': str(assignment)}
