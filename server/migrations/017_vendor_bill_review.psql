@@ -1,0 +1,626 @@
+BEGIN;
+
+CREATE TABLE webos_field_service.vendor_bill_case (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL REFERENCES webos_teams.business,
+    manager text NOT NULL REFERENCES webos_identity.subject,
+    vendor text NOT NULL REFERENCES webos_identity.subject,
+    payer text NOT NULL REFERENCES webos_identity.subject,
+    property_source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    field_source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    book text NOT NULL,
+    property text NOT NULL,
+    site jsonb NOT NULL,
+    request jsonb NOT NULL,
+    CHECK(manager<>vendor AND manager<>payer AND vendor<>payer)
+);
+CREATE TABLE webos_field_service.vendor_bill_visit (
+    bill uuid NOT NULL REFERENCES webos_field_service.vendor_bill_case,
+    assignment uuid PRIMARY KEY REFERENCES webos_field_service.visit_assignment,
+    position integer NOT NULL CHECK(position BETWEEN 1 AND 100),
+    title text NOT NULL,
+    service_day date NOT NULL,
+    scope text NOT NULL,
+    UNIQUE(bill,position),
+    UNIQUE(bill,assignment)
+);
+CREATE TABLE webos_field_service.vendor_bill_agreement (
+    bill uuid PRIMARY KEY REFERENCES webos_field_service.vendor_bill_case,
+    vendor_team uuid NOT NULL REFERENCES webos_teams.business,
+    source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    contract text NOT NULL,
+    document text NOT NULL,
+    filename text NOT NULL,
+    pdf text NOT NULL REFERENCES webos_files.content,
+    ceiling bigint NOT NULL CHECK(ceiling BETWEEN 1 AND 90071992547409),
+    proof text NOT NULL,
+    accepted_at timestamptz
+);
+CREATE TABLE webos_field_service.vendor_bill_invoice (
+    bill uuid PRIMARY KEY REFERENCES webos_field_service.vendor_bill_case,
+    item uuid NOT NULL,
+    local_id text NOT NULL,
+    number text NOT NULL,
+    client text NOT NULL,
+    lines jsonb NOT NULL,
+    total bigint NOT NULL CHECK(total>0),
+    draft bigint NOT NULL UNIQUE REFERENCES webos_exchange.file_revision,
+    issued bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    UNIQUE(item,local_id)
+);
+CREATE TABLE webos_field_service.vendor_bill_decision (
+    bill uuid NOT NULL REFERENCES webos_field_service.vendor_bill_case,
+    line uuid PRIMARY KEY REFERENCES webos_field_service.vendor_bill_visit(assignment),
+    approved boolean NOT NULL,
+    reason text NOT NULL,
+    completion bigint REFERENCES webos_exchange.file_revision,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    FOREIGN KEY(bill,line) REFERENCES webos_field_service.vendor_bill_visit(bill,assignment),
+    CHECK(NOT approved OR completion IS NOT NULL)
+);
+CREATE TABLE webos_field_service.vendor_bill_accounts (
+    bill uuid PRIMARY KEY REFERENCES webos_field_service.vendor_bill_case,
+    item uuid NOT NULL,
+    original bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    book text NOT NULL,
+    mapping jsonb NOT NULL
+);
+CREATE TABLE webos_field_service.vendor_bill_journal (
+    bill uuid REFERENCES webos_field_service.vendor_bill_case,
+    kind text CHECK(kind IN ('approval','payment')),
+    journal jsonb NOT NULL,
+    accepted bigint REFERENCES webos_exchange.file_revision,
+    operation bigint UNIQUE REFERENCES webos_ledger.operations,
+    operation_floor bigint,
+    PRIMARY KEY(bill,kind),
+    CHECK((kind='payment')=(operation IS NOT NULL)),
+    CHECK((kind='approval')=(operation_floor IS NOT NULL))
+);
+
+CREATE FUNCTION webos_field_service.vendor_bill_role(c webos_field_service.vendor_bill_case,who text) RETURNS text
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT CASE
+        WHEN who=c.manager AND webos_field_service.start_client_permission(c.business,c.business,who,'manage') THEN 'manager'
+        WHEN who=c.payer AND webos_field_service.start_client_permission(c.business,c.business,who,'pay') THEN 'payer'
+        WHEN who=c.vendor AND webos_field_service.start_client_permission(c.business,c.business,who,'work')
+             AND webos_accounting.tender_supplier(c.business,who) THEN 'vendor'
+    END
+$$;
+
+CREATE FUNCTION webos_field_service.vendor_bill_access(wanted uuid,who text,duty text DEFAULT NULL)
+RETURNS webos_field_service.vendor_bill_case LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE c webos_field_service.vendor_bill_case; role_name text;
+BEGIN
+    SELECT * INTO c FROM webos_field_service.vendor_bill_case WHERE id=wanted;
+    role_name:=webos_field_service.vendor_bill_role(c,who);
+    IF role_name IS NULL OR (duty IS NOT NULL AND duty<>role_name) THEN
+        RAISE EXCEPTION 'This vendor bill is unavailable to your account' USING ERRCODE='42501'; END IF;
+    RETURN c;
+END $$;
+
+CREATE FUNCTION webos_field_service.vendor_bill_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('read');
+BEGIN
+    RETURN jsonb_build_object('bills',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',c.id,
+        'name',c.site->>'name','number',i.number,'role',r.duty) ORDER BY c.site->>'name',c.id),'[]')
+        FROM webos_field_service.vendor_bill_case c LEFT JOIN webos_field_service.vendor_bill_invoice i ON i.bill=c.id
+        CROSS JOIN LATERAL (SELECT webos_field_service.vendor_bill_role(c,who) duty) r WHERE r.duty IS NOT NULL),
+        'businesses',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'name',b.name) ORDER BY b.name,b.id),'[]')
+        FROM webos_teams.business b WHERE webos_accounting.tender_buyer(b.id,who)));
+END $$;
+
+CREATE FUNCTION webos_field_service.vendor_bill_purpose(wanted uuid) RETURNS text
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT 'Approved property service bill '||wanted
+$$;
+
+CREATE FUNCTION webos_field_service.vendor_bill_amounts(wanted uuid)
+RETURNS TABLE(approved bigint,disputed bigint,pending bigint)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(sum(x.rate) FILTER(WHERE d.approved),0)::bigint,
+        coalesce(sum(x.rate) FILTER(WHERE d.approved=false),0)::bigint,
+        coalesce(sum(x.rate) FILTER(WHERE d.line IS NULL),0)::bigint
+    FROM webos_field_service.vendor_bill_invoice i CROSS JOIN LATERAL jsonb_to_recordset(i.lines) x(id text,rate bigint)
+    JOIN webos_field_service.vendor_bill_visit v ON (v.bill,'visit-'||v.assignment)=(i.bill,x.id)
+    LEFT JOIN webos_field_service.vendor_bill_decision d ON d.line=v.assignment
+    WHERE i.bill=wanted
+$$;
+
+CREATE FUNCTION webos_field_service.vendor_bill_details(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('read'); c webos_field_service.vendor_bill_case;
+    a webos_field_service.vendor_bill_agreement; i webos_field_service.vendor_bill_invoice; totals record; payment jsonb;
+BEGIN
+    c:=webos_field_service.vendor_bill_access(wanted,who);
+    SELECT * INTO a FROM webos_field_service.vendor_bill_agreement WHERE bill=wanted;
+    SELECT * INTO i FROM webos_field_service.vendor_bill_invoice WHERE bill=wanted;
+    SELECT * INTO totals FROM webos_field_service.vendor_bill_amounts(wanted);
+    SELECT jsonb_build_object('reference',o.reference,'amount',o.amount::text,'fee',o.transfer_fee::text,
+           'revision',rev.token)
+        INTO payment FROM webos_field_service.vendor_bill_journal j JOIN webos_ledger.operations o ON o.seq=j.operation
+        JOIN webos_exchange.revision_info rev ON rev.revision=j.accepted WHERE (j.bill,j.kind)=(wanted,'payment');
+    RETURN jsonb_build_object('id',c.id,'site',c.site,'role',webos_field_service.vendor_bill_role(c,who),
+        'funder',(SELECT name FROM webos_teams.business WHERE id=c.business),
+        'vendor',(SELECT username FROM webos_identity.account WHERE subject=c.vendor),
+        'payer',(SELECT username FROM webos_identity.account WHERE subject=c.payer),
+        'payee',(SELECT name FROM webos_teams.business WHERE id=a.vendor_team),'payeeId',a.vendor_team,
+        'contract',CASE WHEN a.bill IS NOT NULL THEN jsonb_build_object('pdf',a.pdf,'filename',a.filename,'proof',a.proof,
+          'ceiling',a.ceiling::text,'accepted',a.accepted_at IS NOT NULL,
+          'revision',(SELECT token FROM webos_exchange.revision_info WHERE revision=a.source)) END,
+        'invoice',CASE WHEN i.bill IS NOT NULL THEN jsonb_build_object('id',i.local_id,'number',i.number,'amount',i.total::text,
+          'draft',(SELECT token FROM webos_exchange.revision_info WHERE revision=i.draft),
+          'issued',(SELECT token FROM webos_exchange.revision_info WHERE revision=i.issued)) END,
+        'approved',totals.approved::text,'disputed',totals.disputed::text,'pending',totals.pending::text,
+        'bookLinked',EXISTS(SELECT FROM webos_field_service.vendor_bill_accounts t WHERE t.bill=wanted),
+        'booked',EXISTS(SELECT FROM webos_field_service.vendor_bill_journal j WHERE (j.bill,j.kind)=(wanted,'approval')),
+        'vendorRecorded',EXISTS(SELECT FROM webos_field_service.vendor_bill_journal j JOIN webos_invoice.cc_allocation cc ON cc.operation=j.operation
+            WHERE (j.bill,cc.item,cc.invoice)=(wanted,i.item,i.local_id)),
+        'paymentPurpose',webos_field_service.vendor_bill_purpose(wanted),'payment',payment,
+        'lines',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',v.assignment,'title',v.title,'day',v.service_day,
+          'scope',v.scope,'amount',rate.rate::text,'approved',d.approved,'reason',d.reason,'completed',r.token)
+          ORDER BY v.position),'[]')
+          FROM webos_field_service.vendor_bill_visit v LEFT JOIN webos_field_service.vendor_bill_decision d ON d.line=v.assignment
+          LEFT JOIN LATERAL (SELECT item->>'rate' AS rate FROM jsonb_array_elements(i.lines) item
+             WHERE item->>'id'='visit-'||v.assignment) rate ON true
+          LEFT JOIN webos_field_service.visit_receipt visit ON visit.assignment=v.assignment
+          LEFT JOIN webos_exchange.revision_info r ON r.revision=visit.accepted WHERE v.bill=wanted));
+END $$;
+
+CREATE FUNCTION webos_field_service.vendor_bill_available(team uuid,f webos_field_service.active_project)
+RETURNS TABLE(id uuid,title text,scheduled text,scope text,worker text,property text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT a.id,v.title,v.scheduled,coalesce(v.notes,''),a.worker,j.property
+    FROM webos_field_service.visit_assignment a JOIN webos_field_service.visit_target t ON t.id=a.target
+    JOIN webos_field_service.work_quote_jobs(f.subject,f.id,f.ordinal) j ON (j.branch,j.job)=(t.branch,t.job)
+    JOIN webos_field_service.saved_visits(webos_field_service.read_fields(f.subject,f.id,f.ordinal)) v
+      ON (v.branch,v.job,v.visit,v.schedule_digest)=(t.branch,t.job,t.visit,a.schedule_digest)
+    WHERE (a.business,t.owner_subject,t.item,j.currency)=(team,f.subject,f.id,'XCC')
+      AND (a.revoked_at IS NULL AND a.expires_at>statement_timestamp() AND v.ready
+        OR EXISTS(SELECT FROM webos_field_service.visit_receipt r WHERE r.assignment=a.id))
+      AND webos_accounting.tender_supplier(team,a.worker)
+      AND NOT EXISTS(SELECT FROM webos_field_service.vendor_bill_visit b WHERE b.assignment=a.id)
+      AND NOT EXISTS(SELECT FROM webos_field_service.work_quote q WHERE q.assignment=a.id)
+$$;
+
+CREATE FUNCTION webos_field_service.vendor_bill_options(team uuid,field_id uuid,field_revision text,
+    property_id uuid,property_revision text) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('read'); f webos_field_service.active_project;
+    site webos_files.current_app_project;
+BEGIN
+    f:=webos_field_service.project_for_manager(team,NULL,field_id,field_revision);
+    site:=webos_field_service.start_client_source(who,team,property_id,property_revision,'property-management/1-json-1');
+    RETURN jsonb_build_object('assignments',(SELECT coalesce(jsonb_agg(jsonb_build_object(
+            'id',a.id,'title',a.title,'date',a.scheduled,'vendor',v.username,
+            'sites',(SELECT coalesce(jsonb_agg(jsonb_build_object('book',s.book,'property',s.property,'name',s.details->>'name')),'[]')
+                FROM webos_field_service.start_client_sites(site.subject,site.id,site.ordinal) s WHERE s.property=a.property)
+        ) ORDER BY a.scheduled,a.title,a.id),'[]')
+        FROM webos_field_service.vendor_bill_available(team,f) a JOIN webos_identity.account v ON v.subject=a.worker AND NOT v.disabled),
+        'payers',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+              FROM webos_identity.account a WHERE NOT a.disabled AND a.subject<>who
+                AND webos_field_service.start_client_permission(team,team,a.subject,'pay')
+                AND webos_files.app_available_to('field-service',a.subject)));
+END $$;
+
+CREATE FUNCTION webos_field_service.vendor_bill_start(wanted uuid,team uuid,field_id uuid,field_revision text,
+    property_id uuid,property_revision text,book_value text,site_value text,assignees uuid[],payer_value text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('replace'); f webos_field_service.active_project;
+    site webos_files.current_app_project; address jsonb; selected jsonb; worker text; match_count integer;
+    evidence jsonb:=jsonb_build_array(team,field_id,field_revision,property_id,property_revision,book_value,site_value,assignees,payer_value);
+    prior webos_field_service.vendor_bill_case;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO prior FROM webos_field_service.vendor_bill_case WHERE id=wanted;
+    IF FOUND THEN
+        IF (prior.manager,prior.request) IS DISTINCT FROM (who,evidence) THEN
+            RAISE EXCEPTION 'Keep the original property and assigned visits' USING ERRCODE='WF409'; END IF;
+        RETURN webos_field_service.vendor_bill_details(wanted);
+    END IF;
+    f:=webos_field_service.project_for_manager(team,NULL,field_id,field_revision);
+    site:=webos_field_service.start_client_source(who,team,property_id,property_revision,'property-management/1-json-1');
+    SELECT s.details INTO address FROM webos_field_service.start_client_sites(site.subject,site.id,site.ordinal) s
+        WHERE (s.book,s.property)=(book_value,site_value);
+    IF address IS NULL OR coalesce(cardinality(assignees),0) NOT BETWEEN 1 AND 100 THEN
+        RAISE EXCEPTION 'Choose an original property and its assigned visits' USING ERRCODE='WF409'; END IF;
+    SELECT count(*),min(v.worker),jsonb_agg(jsonb_build_object('assignment',v.id,
+            'title',v.title,'day',v.scheduled,'scope',v.scope,'position',chosen.pos) ORDER BY chosen.pos)
+        INTO match_count,worker,selected
+        FROM unnest(assignees) WITH ORDINALITY chosen(id,pos)
+        JOIN webos_field_service.vendor_bill_available(team,f) v ON v.id=chosen.id
+        WHERE v.property=site_value
+        HAVING count(DISTINCT v.worker)=1;
+    IF worker IS NULL OR match_count<>cardinality(assignees) OR cardinality(assignees)<>(SELECT count(DISTINCT u) FROM unnest(assignees) u)
+       OR NOT webos_accounting.tender_supplier(team,worker) THEN
+        RAISE EXCEPTION 'Choose unused CC visits for one supplier at the saved property' USING ERRCODE='WF409'; END IF;
+    IF payer_value IN (who,worker) OR who=worker OR NOT webos_field_service.start_client_permission(team,team,payer_value,'pay')
+       OR NOT webos_files.app_available_to('field-service',payer_value) THEN
+        RAISE EXCEPTION 'Choose a separate, appointed payer for this property business' USING ERRCODE='42501'; END IF;
+    INSERT INTO webos_field_service.vendor_bill_case VALUES(wanted,team,who,worker,payer_value,
+        webos_exchange.reference(site.subject,site.id,site.ordinal),webos_exchange.reference(f.subject,f.id,f.ordinal),
+        book_value,site_value,address,evidence);
+    INSERT INTO webos_field_service.vendor_bill_visit
+        SELECT wanted,l.assignment,l.position,l.title,l.day,coalesce(l.scope,'')
+        FROM jsonb_to_recordset(selected) l(assignment uuid,position integer,title text,day date,scope text);
+    RETURN webos_field_service.vendor_bill_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_field_service.vendor_bill_keep_visit() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    IF EXISTS(SELECT FROM webos_field_service.vendor_bill_visit v WHERE v.assignment=NEW.assignment) THEN
+        RAISE EXCEPTION 'This visit is assigned to an existing vendor bill review' USING ERRCODE='WF409'; END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER vendor_bill_keep_visit BEFORE INSERT ON webos_field_service.work_quote
+FOR EACH ROW EXECUTE FUNCTION webos_field_service.vendor_bill_keep_visit();
+
+CREATE FUNCTION webos_field_service.vendor_bill_contract_rows(f webos_files.current_app_project,wanted uuid)
+RETURNS TABLE(contract text,document text,digest text,title text,name text,ceiling bigint)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT x.contract,x.document,x.digest,c.title,x.details->>'name',c.amount::bigint
+    FROM webos_field_service.start_client_documents(f) x
+    JOIN webos_contracts.book b ON (b.owner_subject,b.item,b.ordinal)=(f.subject,f.id,f.ordinal)
+    JOIN webos_contracts.contract c ON (c.book,c.id)=(b.book,x.contract)
+    WHERE c.currency='XCC' AND c.amount BETWEEN 1 AND 90071992547409 AND mod(c.amount,1)=0
+      AND coalesce(c.billing,'one-time')='one-time' AND NOT EXISTS(SELECT FROM webos_field_service.vendor_bill_visit v
+          WHERE v.bill=wanted AND (v.service_day<nullif(c.starts,'')::date OR v.service_day>nullif(c.ends,'')::date))
+$$;
+
+CREATE FUNCTION webos_field_service.vendor_bill_contracts(wanted uuid,source_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('read'); c webos_field_service.vendor_bill_case;
+    f webos_files.current_app_project;
+BEGIN
+    c:=webos_field_service.vendor_bill_access(wanted,who,'vendor');
+    f:=webos_field_service.start_client_source(who,NULL,source_id,expected,'contracts/1-json-1');
+    RETURN (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.title,x.name),'[]')
+        FROM webos_field_service.vendor_bill_contract_rows(f,wanted) x);
+END $$;
+
+CREATE FUNCTION webos_field_service.vendor_bill_offer(wanted uuid,team uuid,source_id uuid,expected text,contract_value text,
+    document_value text,proof_value text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('replace'); c webos_field_service.vendor_bill_case;
+    f webos_files.current_app_project; a webos_field_service.vendor_bill_agreement; src record; original bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    c:=webos_field_service.vendor_bill_access(wanted,who,'vendor');
+    IF team=c.business OR NOT webos_business.owns(team,who) OR NOT webos_accounting.tender_buyer(team,who) THEN
+        RAISE EXCEPTION 'Select the appointed vendor’s organization' USING ERRCODE='42501'; END IF;
+    SELECT * INTO a FROM webos_field_service.vendor_bill_agreement WHERE bill=wanted;
+    IF FOUND THEN
+        IF (a.vendor_team,a.contract,a.document,a.pdf,(SELECT token FROM webos_exchange.revision_info WHERE revision=a.source))
+            IS DISTINCT FROM (team,contract_value,document_value,proof_value,expected) THEN
+            RAISE EXCEPTION 'Keep the exact original service terms and vendor' USING ERRCODE='WF409'; END IF;
+        RETURN webos_field_service.vendor_bill_details(wanted);
+    END IF;
+    f:=webos_field_service.start_client_source(who,team,source_id,expected,'contracts/1-json-1');
+    SELECT * INTO src FROM webos_field_service.vendor_bill_contract_rows(f,wanted) r
+        WHERE (r.contract,r.document,r.digest)=(contract_value,document_value,proof_value);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose the original CC service agreement for these visits' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_teams.bind_app_project(team,f.id,expected,'contracts/1-json-1');
+    original:=webos_exchange.reference(f.subject,f.id,f.ordinal);
+    INSERT INTO webos_field_service.vendor_bill_agreement(bill,vendor_team,source,contract,document,filename,pdf,ceiling,proof)
+         VALUES(wanted,team,original,src.contract,src.document,src.name,src.digest,src.ceiling,
+         encode(sha256(convert_to(jsonb_build_array(wanted,team,original,src.contract,src.document,src.digest,src.ceiling)::text,'UTF8')),'hex'));
+    RETURN webos_field_service.vendor_bill_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_field_service.vendor_bill_pdf(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    PERFORM webos_field_service.vendor_bill_access(wanted,webos_field_service.start_client_actor('read'));
+    RETURN (SELECT jsonb_build_object('name',a.filename,'sha256',a.pdf,'data',encode(x.bytes,'base64'))
+            FROM webos_field_service.vendor_bill_agreement a JOIN webos_files.content x ON x.digest=a.pdf WHERE a.bill=wanted);
+END $$;
+
+CREATE FUNCTION webos_field_service.vendor_bill_accept(wanted uuid,proof_value text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    PERFORM webos_field_service.vendor_bill_access(wanted,webos_field_service.start_client_actor('replace'),'manager');
+    UPDATE webos_field_service.vendor_bill_agreement SET accepted_at=coalesce(accepted_at,clock_timestamp())
+        WHERE (bill,proof)=(wanted,proof_value);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Review the exact service agreement first' USING ERRCODE='WF409'; END IF;
+    RETURN webos_field_service.vendor_bill_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_field_service.vendor_bill_draft(wanted uuid,source_id uuid,expected text,prices jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('replace'); c webos_field_service.vendor_bill_case;
+    a webos_field_service.vendor_bill_agreement; f webos_files.current_app_project; prior webos_field_service.vendor_bill_invoice;
+    doc jsonb; invoice_doc jsonb; lines jsonb; saved record; total_value bigint; scheduled date;
+    client_name text; client_key text:='property-client-'||wanted; path text[];
+    invoice_id text:='property-service-'||wanted; invoice_number text:='PS-'||upper(left(replace(wanted::text,'-',''),16));
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    c:=webos_field_service.vendor_bill_access(wanted,who,'vendor');
+    SELECT * INTO a FROM webos_field_service.vendor_bill_agreement WHERE bill=wanted;
+    IF a.accepted_at IS NULL OR NOT webos_business.owns(a.vendor_team,who) THEN
+        RAISE EXCEPTION 'Use the signed service agreement for your vendor organization' USING ERRCODE='WF409'; END IF;
+    IF prices IS NULL OR (SELECT count(*) FROM jsonb_each(prices))<>(SELECT count(*) FROM webos_field_service.vendor_bill_visit WHERE bill=wanted)
+       OR EXISTS(SELECT FROM webos_field_service.vendor_bill_visit v WHERE v.bill=wanted AND NOT prices ? v.assignment::text) THEN
+        RAISE EXCEPTION 'Set the original charge for each assigned visit' USING ERRCODE='WF409'; END IF;
+    SELECT sum((prices->>v.assignment::text)::bigint),max(v.service_day),
+        jsonb_agg(jsonb_build_object('id','visit-'||v.assignment,'name',v.title,'qty',1,'unit','visit',
+            'rate',(prices->>v.assignment::text)::bigint,'details',v.service_day||' · Assignment '||v.assignment||E'\n'||v.scope)
+            ORDER BY v.position)
+        INTO total_value,scheduled,lines FROM webos_field_service.vendor_bill_visit v WHERE v.bill=wanted;
+    SELECT * INTO prior FROM webos_field_service.vendor_bill_invoice WHERE bill=wanted;
+    IF FOUND THEN
+        IF (prior.item,prior.lines) IS DISTINCT FROM (source_id,lines) THEN
+            RAISE EXCEPTION 'Keep the original billed visits and prices' USING ERRCODE='WF409'; END IF;
+        RETURN webos_field_service.vendor_bill_details(wanted);
+    END IF;
+    IF total_value<=0 OR total_value>a.ceiling THEN
+        RAISE EXCEPTION 'The bill exceeds the amount of the signed service agreement' USING ERRCODE='WF409'; END IF;
+    IF scheduled>(now() AT TIME ZONE 'UTC')::date THEN
+        RAISE EXCEPTION 'Bill only visits already due at the property' USING ERRCODE='WF409'; END IF;
+    f:=webos_field_service.start_client_source(who,a.vendor_team,source_id,expected,'invoicing/1-json-1');
+    PERFORM webos_teams.bind_app_project(a.vendor_team,f.id,expected,'invoicing/1-json-1');
+    doc:=webos_invoice.read_native(f.subject,f.id,f.ordinal);
+    SELECT b.name INTO STRICT client_name FROM webos_teams.business b WHERE b.id=c.business;
+    IF EXISTS(SELECT FROM jsonb_array_elements(doc#>'{backup,clients}') customers WHERE customers->>'id'=client_key)
+       OR EXISTS(SELECT FROM webos_invoice.documents(doc) d
+           WHERE d.body->>'number'=invoice_number OR d.body->>'id'=invoice_id) THEN
+        RAISE EXCEPTION 'Choose an invoice book without an unrelated copy of this bill' USING ERRCODE='WF409'; END IF;
+    doc:=jsonb_set(doc,'{backup,clients}',(doc#>'{backup,clients}')||jsonb_build_array(
+        jsonb_build_object('id',client_key,'name',client_name,'currency','XCC')));
+    scheduled:=(now() AT TIME ZONE 'UTC')::date;
+    invoice_doc:=jsonb_build_object('id',invoice_id,'kind','invoice','status','draft','number',invoice_number,
+        'clientId',client_key,'currency','XCC','issueDate',scheduled,'dueDate',scheduled+14,
+        'reference','Property services '||wanted,'notes',concat_ws(' · ',c.site->>'name',c.site->>'addressText'),
+        'items',lines,'taxes','[]'::jsonb,'taxInclusive',false,'discountType','none','discountValue',0,'payments','[]'::jsonb);
+    IF (SELECT total FROM webos_invoice.amounts(invoice_doc)) IS DISTINCT FROM total_value*100 THEN
+        RAISE EXCEPTION 'The native invoice differs from the billed visits' USING ERRCODE='WF409'; END IF;
+    path:=ARRAY['backup','docs',extract(year FROM scheduled)::integer::text];
+    doc:=jsonb_set(doc,path,coalesce(doc#>path,'[]')||jsonb_build_array(invoice_doc));
+    SELECT * INTO STRICT saved FROM webos_invoice.save_project(f.id,f.title,expected,convert_to(doc::text,'UTF8'));
+    INSERT INTO webos_field_service.vendor_bill_invoice(bill,item,local_id,number,client,lines,total,draft)
+        VALUES(wanted,f.id,invoice_id,invoice_number,client_key,lines,total_value,
+            webos_exchange.reference(who,f.id,split_part(saved.revision,'.',2)::bigint));
+    RETURN webos_field_service.vendor_bill_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_field_service.vendor_bill_keep_invoice() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE bill_row webos_field_service.vendor_bill_invoice; doc jsonb; original jsonb; items jsonb; state text; paid_ref text;
+BEGIN
+    FOR bill_row IN SELECT i.* FROM webos_field_service.vendor_bill_invoice i
+        JOIN webos_field_service.vendor_bill_case c ON c.id=i.bill WHERE (c.vendor,i.item)=(NEW.subject,NEW.id) LOOP
+        IF doc IS NULL THEN doc:=webos_invoice.read_native(NEW.subject,NEW.id,NEW.ordinal); END IF;
+        SELECT d.body INTO original FROM webos_invoice.documents(doc) d WHERE d.body->>'id'=bill_row.local_id;
+        state:=original->>'status';
+        SELECT jsonb_agg(jsonb_build_object('id',i->>'id','name',i->>'name','qty',(i->>'qty')::numeric,'rate',(i->>'rate')::numeric,
+            'unit',i->>'unit','details',i->>'details') ORDER BY n)
+            INTO items FROM jsonb_array_elements(original->'items') WITH ORDINALITY a(i,n);
+        SELECT o.reference INTO paid_ref FROM webos_field_service.vendor_bill_journal j
+            JOIN webos_ledger.operations o ON o.seq=j.operation WHERE (j.bill,j.kind)=(bill_row.bill,'payment');
+        IF (original->>'kind',original->>'number',original->>'clientId',original->>'currency',original->>'reference',items)
+           IS DISTINCT FROM ('invoice',bill_row.number,bill_row.client,'XCC','Property services '||bill_row.bill,bill_row.lines)
+           OR (SELECT total FROM webos_invoice.amounts(original)) IS DISTINCT FROM bill_row.total*100
+           OR state NOT IN ('draft','sent') OR original->>'deletedAt' IS NOT NULL
+           OR (bill_row.issued IS NOT NULL AND state<>'sent')
+           OR (SELECT count(*) FROM jsonb_array_elements(original->'payments'))>1
+           OR EXISTS(SELECT FROM jsonb_array_elements(original->'payments') p
+              WHERE paid_ref IS NULL OR p#>>'{ccSettlement,reference}' IS DISTINCT FROM paid_ref
+                 OR (p#>>'{ccSettlement,principal}')::bigint IS DISTINCT FROM
+                    (SELECT t.approved FROM webos_field_service.vendor_bill_amounts(bill_row.bill) t)
+                 OR webos_invoice.minor_units(p->'amount','XCC') IS DISTINCT FROM
+                    (SELECT t.approved*100 FROM webos_field_service.vendor_bill_amounts(bill_row.bill) t)) THEN
+            RAISE EXCEPTION 'Preserve the original billed visits and verified CC receipt' USING ERRCODE='WF409'; END IF;
+        IF state='sent' AND bill_row.issued IS NULL THEN
+            UPDATE webos_field_service.vendor_bill_invoice
+                SET issued=webos_exchange.reference(NEW.subject,NEW.id,NEW.ordinal) WHERE bill=bill_row.bill;
+        END IF;
+    END LOOP;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER vendor_bill_keep_invoice AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='invoicing/1-json-1') EXECUTE FUNCTION webos_field_service.vendor_bill_keep_invoice();
+
+CREATE FUNCTION webos_field_service.vendor_bill_decide(wanted uuid,assignment_id uuid,approve_value boolean,reason_value text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('replace'); c webos_field_service.vendor_bill_case;
+    prior webos_field_service.vendor_bill_decision; completion_id bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    c:=webos_field_service.vendor_bill_access(wanted,who,'manager');
+    IF NOT EXISTS(SELECT FROM webos_field_service.vendor_bill_invoice i WHERE i.bill=wanted AND i.issued IS NOT NULL)
+       OR NOT EXISTS(SELECT FROM webos_field_service.vendor_bill_visit v WHERE (v.bill,v.assignment)=(wanted,assignment_id)) THEN
+        RAISE EXCEPTION 'Choose a line from the issued vendor bill' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO prior FROM webos_field_service.vendor_bill_decision WHERE line=assignment_id;
+    IF FOUND THEN
+        IF (prior.approved,prior.reason) IS DISTINCT FROM (approve_value,reason_value) THEN
+            RAISE EXCEPTION 'Keep the original signed review decision' USING ERRCODE='WF409'; END IF;
+        RETURN webos_field_service.vendor_bill_details(wanted);
+    END IF;
+    SELECT r.accepted INTO completion_id FROM webos_field_service.visit_receipt r
+        JOIN webos_exchange.revision_info i ON i.revision=r.accepted
+        JOIN webos_files.revision e ON (e.subject,e.id,e.ordinal)=(i.subject,i.id,i.ordinal)
+        WHERE r.assignment=assignment_id AND e.actor=c.vendor;
+    IF approve_value AND completion_id IS NULL THEN
+        RAISE EXCEPTION 'The vendor has no signed completion for this visit' USING ERRCODE='WF409'; END IF;
+    INSERT INTO webos_field_service.vendor_bill_decision(bill,line,approved,reason,completion)
+        VALUES(wanted,assignment_id,approve_value,reason_value,completion_id);
+    RETURN webos_field_service.vendor_bill_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_field_service.vendor_bill_mapping(b webos_accounting.book,mapping jsonb) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH roles(key,types) AS (VALUES ('expense',ARRAY['expense','otherExpense','cogs']),
+      ('payable',ARRAY['ap']),('wallet',ARRAY['bank']),('fee',ARRAY['expense','otherExpense']))
+    SELECT count(*)=4 AND count(DISTINCT r.id)=4 FROM roles p
+        JOIN webos_accounting.record r ON (r.book,r.collection,r.id)=(b.book,'accounts',mapping->>p.key)
+        WHERE r.fields->>'type'=ANY(p.types) AND coalesce((r.fields->>'active')::boolean,true)
+$$;
+
+CREATE FUNCTION webos_field_service.vendor_bill_account_options(wanted uuid,source_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('read'); c webos_field_service.vendor_bill_case; f webos_files.current_app_project;
+BEGIN
+    c:=webos_field_service.vendor_bill_access(wanted,who,'manager');
+    f:=webos_accounting.tender_source(who,c.business,source_id,expected,'accounting/1-json-1');
+    RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.local_id,'name',coalesce(b.profile->>'name',b.local_id),
+        'accounts',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',r.id,'name',r.fields->>'name','type',r.fields->>'type')
+            ORDER BY r.fields->>'name',r.id),'[]') FROM webos_accounting.record r
+            WHERE (r.book,r.collection)=(b.book,'accounts') AND coalesce((r.fields->>'active')::boolean,true)))
+        ORDER BY b.position),'[]') FROM webos_accounting.tender_books(f,'XCC') b);
+END $$;
+
+CREATE FUNCTION webos_field_service.vendor_bill_bind(wanted uuid,source_id uuid,expected text,book_value text,mapping jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('replace'); c webos_field_service.vendor_bill_case;
+    f webos_files.current_app_project; existing webos_field_service.vendor_bill_accounts; b webos_accounting.book;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    c:=webos_field_service.vendor_bill_access(wanted,who,'manager');
+    SELECT * INTO existing FROM webos_field_service.vendor_bill_accounts WHERE bill=wanted;
+    IF FOUND THEN
+        IF (existing.item,existing.book,existing.mapping,(SELECT token FROM webos_exchange.revision_info WHERE revision=existing.original))
+            IS DISTINCT FROM (source_id,book_value,mapping,expected) THEN
+            RAISE EXCEPTION 'Keep the original vendor bill account mapping' USING ERRCODE='WF409'; END IF;
+        RETURN webos_field_service.vendor_bill_details(wanted);
+    END IF;
+    f:=webos_accounting.tender_source(who,c.business,source_id,expected,'accounting/1-json-1');
+    SELECT * INTO b FROM webos_accounting.tender_books(f,'XCC') x WHERE x.local_id=book_value;
+    IF NOT webos_field_service.vendor_bill_mapping(b,mapping) THEN
+        RAISE EXCEPTION 'Choose separate active expense, payable, wallet and fee accounts' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_accounting.bind_app_book(c.business,f.id,expected);
+    INSERT INTO webos_field_service.vendor_bill_accounts VALUES(wanted,f.id,webos_exchange.reference(f.subject,f.id,f.ordinal),book_value,mapping);
+    RETURN webos_field_service.vendor_bill_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_field_service.vendor_bill_post(wanted uuid,receipt_reference text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('replace'); c webos_field_service.vendor_bill_case;
+    a webos_field_service.vendor_bill_agreement; source webos_field_service.vendor_bill_invoice;
+    ac webos_field_service.vendor_bill_accounts; prior webos_field_service.vendor_bill_journal;
+    op webos_ledger.operations; totals record; kind_value text; note_value text; lines jsonb; journal_doc jsonb;
+    f webos_files.current_app_project; b webos_accounting.book; revision_id bigint;
+    posting_day date; min_operation bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    c:=webos_field_service.vendor_bill_access(wanted,who,'manager');
+    SELECT * INTO ac FROM webos_field_service.vendor_bill_accounts WHERE bill=wanted;
+    SELECT * INTO source FROM webos_field_service.vendor_bill_invoice WHERE bill=wanted;
+    SELECT * INTO totals FROM webos_field_service.vendor_bill_amounts(wanted);
+    IF ac.item IS NULL OR source.issued IS NULL OR totals.approved=0 OR totals.pending<>0 THEN
+        RAISE EXCEPTION 'Review every billed visit and link the book before posting accepted costs' USING ERRCODE='WF409'; END IF;
+    kind_value:=CASE WHEN receipt_reference IS NULL THEN 'approval' ELSE 'payment' END;
+    SELECT * INTO prior FROM webos_field_service.vendor_bill_journal j WHERE (j.bill,j.kind)=(wanted,kind_value);
+    IF FOUND THEN
+        IF receipt_reference IS DISTINCT FROM (SELECT o.reference FROM webos_ledger.operations o WHERE o.seq=prior.operation) THEN
+            RAISE EXCEPTION 'Keep the original settlement receipt' USING ERRCODE='WF409'; END IF;
+        RETURN webos_field_service.vendor_bill_details(wanted);
+    END IF;
+    f:=webos_accounting.tender_source(who,c.business,ac.item,NULL,'accounting/1-json-1');
+    SELECT * INTO b FROM webos_accounting.tender_books(f,'XCC') x WHERE x.local_id=ac.book;
+    IF NOT webos_field_service.vendor_bill_mapping(b,ac.mapping) THEN
+        RAISE EXCEPTION 'Reopen the original mapped accounts' USING ERRCODE='WF409'; END IF;
+    IF receipt_reference IS NULL THEN
+        posting_day:=(now() AT TIME ZONE 'UTC')::date;
+        note_value:='Accepted visits';
+        SELECT jsonb_agg(webos_accounting.tender_line(ac.mapping->>'expense',(item->>'rate')::bigint*100,
+            v.title||' · Assignment '||v.assignment) ORDER BY v.position) INTO lines
+            FROM webos_field_service.vendor_bill_visit v JOIN webos_field_service.vendor_bill_decision d ON d.line=v.assignment
+            CROSS JOIN LATERAL jsonb_array_elements(source.lines) item
+            WHERE v.bill=wanted AND d.approved AND item->>'id'='visit-'||v.assignment;
+        lines:=lines||jsonb_build_array(webos_accounting.tender_line(ac.mapping->>'payable',-totals.approved*100,source.number));
+        SELECT coalesce(max(seq),0) INTO min_operation FROM webos_ledger.operations;
+    ELSE
+        SELECT * INTO a FROM webos_field_service.vendor_bill_agreement WHERE bill=wanted;
+        SELECT j.operation_floor INTO min_operation FROM webos_field_service.vendor_bill_journal j WHERE (j.bill,j.kind)=(wanted,'approval');
+        IF min_operation IS NULL THEN RAISE EXCEPTION 'Post the approved visits before settling' USING ERRCODE='WF409'; END IF;
+        SELECT o.* INTO op FROM webos_ledger.operations o JOIN webos_business.transfer_signature t ON t.operation=o.seq
+            WHERE (o.reference,o.kind,o.status,o.subject,t.signer,t.purpose,o.amount)=
+              (receipt_reference,'transfer','posted','party:'||c.business,c.payer,webos_field_service.vendor_bill_purpose(wanted),totals.approved)
+              AND o.seq>min_operation
+              AND EXISTS(SELECT FROM webos_ledger.movements m WHERE (m.operation,m.source,m.destination,m.amount)=
+                (o.seq,'regular:party:'||c.business,'regular:party:'||a.vendor_team,totals.approved))
+              AND (o.transfer_fee=0 OR EXISTS(SELECT FROM webos_ledger.movements m WHERE (m.operation,m.source,m.destination,m.amount)=
+                (o.seq,'regular:party:'||c.business,'treasury',o.transfer_fee)))
+              AND NOT EXISTS(SELECT FROM webos_ledger.operations r WHERE (r.related,r.kind,r.status)=(o.reference,'reversal','posted'));
+        IF op.seq IS NULL THEN
+            RAISE EXCEPTION 'Use the appointed payer’s cleared transfer for the approved principal and this vendor' USING ERRCODE='WF409'; END IF;
+        posting_day:=(to_timestamp(op.finished_at) AT TIME ZONE 'UTC')::date;
+        note_value:='Paid approved visits · '||op.reference;
+        lines:=jsonb_build_array(webos_accounting.tender_line(ac.mapping->>'payable',op.amount*100,source.number),
+            webos_accounting.tender_line(ac.mapping->>'wallet',-(op.amount+op.transfer_fee)*100,op.reference));
+        IF op.transfer_fee>0 THEN
+            lines:=lines||jsonb_build_array(webos_accounting.tender_line(ac.mapping->>'fee',op.transfer_fee*100,'Ordinary sending fee'));
+        END IF;
+        min_operation:=NULL;
+    END IF;
+    IF coalesce(b.backup_header#>>'{settings,closeDate}','')>=posting_day::text THEN
+        RAISE EXCEPTION 'Open the Accounting period for the exact posting date' USING ERRCODE='WF409'; END IF;
+    journal_doc:=jsonb_build_object('id','vendor-'||wanted||'-'||kind_value,'num',source.number||'-'||kind_value,
+        'type','journal','date',posting_day,'memo',concat_ws(' · ',source.number,c.site->>'name',note_value),'lines',lines);
+    INSERT INTO webos_field_service.vendor_bill_journal(bill,kind,journal,operation,operation_floor)
+        VALUES(wanted,kind_value,journal_doc,op.seq,min_operation);
+    revision_id:=webos_accounting.tender_write(f,b,journal_doc,who);
+    UPDATE webos_field_service.vendor_bill_journal SET accepted=revision_id WHERE (bill,kind)=(wanted,kind_value);
+    RETURN webos_field_service.vendor_bill_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_field_service.vendor_bill_receive(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('replace'); c webos_field_service.vendor_bill_case;
+    source webos_field_service.vendor_bill_invoice; f webos_files.current_app_project; op webos_ledger.operations;
+    approved bigint; accepted text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    c:=webos_field_service.vendor_bill_access(wanted,who,'vendor');
+    SELECT * INTO source FROM webos_field_service.vendor_bill_invoice WHERE bill=wanted;
+    SELECT o.* INTO op FROM webos_field_service.vendor_bill_journal j JOIN webos_ledger.operations o ON o.seq=j.operation
+        WHERE (j.bill,j.kind)=(wanted,'payment');
+    IF op.seq IS NULL OR source.issued IS NULL THEN
+        RAISE EXCEPTION 'Wait for the verified vendor bill payment' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO f FROM webos_files.current_app_project p WHERE (p.subject,p.id,p.codec)=(who,source.item,'invoicing/1-json-1');
+    IF NOT FOUND THEN RAISE EXCEPTION 'Reopen the original vendor invoice book' USING ERRCODE='WF409'; END IF;
+    SELECT x.approved INTO approved FROM webos_field_service.vendor_bill_amounts(wanted) x;
+    accepted:=webos_invoice.apply_cc(NULL,f.id,f.id::text||'.'||f.ordinal,source.local_id,op.reference,
+        approved,approved::numeric,'Approved property visits · '||source.number);
+    RETURN jsonb_build_object('revision',accepted,'reference',op.reference,'amount',approved::text);
+END $$;
+
+CREATE FUNCTION webos_field_service.vendor_bill_keep_journals() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    IF EXISTS(SELECT FROM webos_field_service.vendor_bill_journal p JOIN webos_field_service.vendor_bill_accounts a USING(bill)
+        JOIN webos_field_service.vendor_bill_case c ON c.id=p.bill WHERE (c.manager,a.item)=(NEW.subject,NEW.id) AND NOT EXISTS(
+            SELECT FROM webos_accounting.snapshot x JOIN webos_accounting.book b USING(snapshot)
+            JOIN webos_accounting.record r ON (r.book,r.collection,r.id)=(b.book,'txns',p.journal->>'id')
+            WHERE (x.owner_subject,x.item,x.ordinal,b.local_id)=(NEW.subject,NEW.id,NEW.ordinal,a.book)
+              AND b.backup_header#>>'{settings,currency}'='XCC'
+              AND r.fields-ARRAY['attachments','createdAt','updatedAt']=p.journal-ARRAY['id','lines']
+              AND (SELECT jsonb_agg(n.fields||jsonb_build_object('accountId',n.account,'debit',n.debit,'credit',n.credit)
+                  ORDER BY n.position) FROM webos_accounting.journal_line n WHERE (n.book,n.txn)=(b.book,r.id))=p.journal->'lines'))
+    THEN RAISE EXCEPTION 'Keep the signed vendor bill journals in the original book' USING ERRCODE='WF409'; END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER vendor_bill_keep_journals AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='accounting/1-json-1') EXECUTE FUNCTION webos_field_service.vendor_bill_keep_journals();
+
+REVOKE ALL ON webos_field_service.vendor_bill_case,webos_field_service.vendor_bill_visit,
+    webos_field_service.vendor_bill_agreement,webos_field_service.vendor_bill_invoice,webos_field_service.vendor_bill_decision,
+    webos_field_service.vendor_bill_accounts,webos_field_service.vendor_bill_journal FROM PUBLIC;
+DO $$
+DECLARE entry regprocedure;
+BEGIN
+    FOR entry IN SELECT p.oid::regprocedure FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+       WHERE n.nspname='webos_field_service' AND starts_with(p.proname,'vendor_bill_') LOOP
+        EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC',entry);
+    END LOOP;
+END $$;
+GRANT EXECUTE ON FUNCTION webos_field_service.vendor_bill_list(),webos_field_service.vendor_bill_details(uuid),
+    webos_field_service.vendor_bill_options(uuid,uuid,text,uuid,text),
+    webos_field_service.vendor_bill_start(uuid,uuid,uuid,text,uuid,text,text,text,uuid[],text),
+    webos_field_service.vendor_bill_contracts(uuid,uuid,text),webos_field_service.vendor_bill_offer(uuid,uuid,uuid,text,text,text,text),
+    webos_field_service.vendor_bill_pdf(uuid),webos_field_service.vendor_bill_accept(uuid,text),
+    webos_field_service.vendor_bill_draft(uuid,uuid,text,jsonb),webos_field_service.vendor_bill_decide(uuid,uuid,boolean,text),
+    webos_field_service.vendor_bill_account_options(uuid,uuid,text),webos_field_service.vendor_bill_bind(uuid,uuid,text,text,jsonb),
+    webos_field_service.vendor_bill_post(uuid,text),webos_field_service.vendor_bill_receive(uuid) TO :"files_role";
+
+COMMIT;

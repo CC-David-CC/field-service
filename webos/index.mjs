@@ -50,6 +50,8 @@ export function mount(host) {
     }
     installFirstClientVisits(view,context,controller.signal);
     installWorkQuotes(view,host,context,controller.signal);
+    const {installVendorBillReview} = await import('./vendor-bill-review.mjs');
+    installVendorBillReview(view,context,controller.signal,manifest.id);
     const {installVanStock} = await import('./van-stock.mjs');
     if (!context.valid() || controller.signal.aborted) return;
     installVanStock(view,context,controller.signal,true);

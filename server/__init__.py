@@ -10,7 +10,7 @@ from aiohttp import web
 from psycopg import Error
 from psycopg.types.json import Jsonb
 
-from webos_storage.policy import Denied, exact, parts
+from webos_storage.policy import Denied, exact, integer, parts
 from webos_storage.team_projects import dispatch_project
 
 
@@ -58,6 +58,25 @@ WORK_QUOTE_FIELDS = {
     'work-quote-draft': ('quote','project','revision'),
 }
 WORK_QUOTE_WRITES = {'work-quote-start','work-quote-offer','work-quote-extra','work-quote-decide','work-quote-draft'}
+VENDOR_BILL_SOURCE = ('project', 'revision')
+VENDOR_BILL_FIELDS = {
+    'vendor-bill-list': (),
+    'vendor-bill-details': ('bill',),
+    'vendor-bill-options': WORK_QUOTE_SOURCE,
+    'vendor-bill-start': ('bill', *WORK_QUOTE_SOURCE, 'book', 'property', 'assignments', 'payer'),
+    'vendor-bill-contracts': ('bill', *VENDOR_BILL_SOURCE),
+    'vendor-bill-offer': ('bill', 'business', *VENDOR_BILL_SOURCE, 'contract', 'document', 'proof'),
+    'vendor-bill-pdf': ('bill',),
+    'vendor-bill-accept': ('bill', 'proof'),
+    'vendor-bill-draft': ('bill', *VENDOR_BILL_SOURCE, 'prices'),
+    'vendor-bill-decide': ('bill', 'assignment', 'accepted', 'reason'),
+    'vendor-bill-account-options': ('bill', *VENDOR_BILL_SOURCE),
+    'vendor-bill-bind': ('bill', *VENDOR_BILL_SOURCE, 'book', 'mapping'),
+    'vendor-bill-post': ('bill', 'reference'),
+    'vendor-bill-receive': ('bill',),
+}
+VENDOR_BILL_READS = ('vendor-bill-list', 'vendor-bill-details', 'vendor-bill-options', 'vendor-bill-contracts',
+                     'vendor-bill-pdf', 'vendor-bill-account-options')
 
 
 VAN_STOCK_SOURCE = ('business', 'fieldProject', 'fieldRevision', 'stockProject', 'stockRevision')
@@ -249,6 +268,57 @@ def work_quote_request(store, principal, request):
         return db.execute(statement,args).fetchone()[0]
 
 
+def vendor_bill_value(request, field):
+    value = request[field]
+    if field in ('bill', 'assignment'):
+        return UUID(identifier(value))
+    if field == 'assignments':
+        if not isinstance(value, list) or not 1 <= len(value) <= 100:
+            raise Denied('Choose from one to 100 assigned visits')
+        return [UUID(identifier(assignment)) for assignment in value]
+    if field == 'prices':
+        if not isinstance(value, dict) or not 1 <= len(value) <= 100:
+            raise Denied('Enter the original charges for these visits')
+        return Jsonb({identifier(assignment): integer(amount, 1, 90_071_992_547_409)
+                      for assignment, amount in value.items()})
+    if field == 'mapping':
+        if not isinstance(value, dict):
+            raise Denied('Choose the vendor bill accounts')
+        exact(value, ('expense', 'payable', 'wallet', 'fee'))
+        return Jsonb({key: first_client_value({'book': account}, 'book') for key, account in value.items()})
+    if field == 'reference':
+        if value is None or isinstance(value, str) and re.fullmatch(r'transfer:[a-f0-9]{64}', value):
+            return value
+        raise Denied('Enter the signed Ledger transfer reference')
+    if field == 'reason':
+        return work_quote_value({'scope': value}, 'scope')
+    return work_quote_value(request, field)
+
+
+def vendor_bill_request(store, principal, request):
+    if principal.kind != 'registered':
+        raise Denied('Sign in for vendor bill review')
+    operation = request['operation']
+    fields = VENDOR_BILL_FIELDS[operation]
+    exact(request, ('resource', 'operation', *fields))
+    args = tuple(vendor_bill_value(request, field) for field in fields)
+    command = operation.replace('-', '_')
+    placeholders = ','.join('%s' for _ in args)
+    transaction = store.tree if operation in VENDOR_BILL_READS else store.mutation
+    with transaction(principal) as db:
+        try:
+            result, = db.execute(f'SELECT webos_field_service.{command}({placeholders})', args).fetchone()
+        except Error as error:
+            if error.sqlstate == '42501':
+                raise web.HTTPForbidden(text='This vendor bill action is unavailable to your account') from error
+            if error.sqlstate == 'WF409':
+                raise web.HTTPConflict(text=error.diag.message_primary) from error
+            raise
+    if operation in ('vendor-bill-post', 'vendor-bill-draft', 'vendor-bill-receive') and store.on_project_activity:
+        store.on_project_activity(principal)
+    return result
+
+
 def van_stock_quantity(value, minimum):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise Denied('Enter a quantity with up to three decimal places')
@@ -322,6 +392,8 @@ def dispatch(store, principal, request):
         return first_client_request(store,principal,request)
     if operation in WORK_QUOTE_FIELDS:
         return work_quote_request(store,principal,request)
+    if operation in VENDOR_BILL_FIELDS:
+        return vendor_bill_request(store,principal,request)
     if operation in VAN_STOCK_FIELDS:
         return van_stock_request(store,principal,request)
     if operation not in VISIT_FIELDS:
