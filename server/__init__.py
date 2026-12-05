@@ -29,6 +29,18 @@ VISIT_FIELDS = {
 TEAM_COMMANDS = ('team-list', 'team-create', 'team-member')
 CREDENTIAL_COMMANDS = ('credential-options','credential-assess','credential-require')
 VISIT_KEY_FIELDS = ('branch','job','visit')
+FIRST_CLIENT_FIELDS = {
+    'first-client-work-list': (),
+    'first-client-work-options': ('source','start','business','scope','project','revision'),
+    'first-client-work-submit': ('target','business','scope','project','revision','pipeline','deal','customer'),
+    'first-client-work-offer': ('target','start','project','revision','contract','document','proof','terms'),
+    'first-client-work-pdf': ('start','agreement'),
+    'first-client-work-reply': ('start','agreement','target','proof','accepted'),
+    'first-client-work-roster': ('start','fieldProject','fieldRevision'),
+    'first-client-work-dispatch': ('start','target','agreement','propertyProject','propertyRevision','book','property',
+                                   'fieldProject','fieldRevision','branch','board','version','shift','instructions'),
+}
+FIRST_CLIENT_WRITES = {'first-client-work-submit','first-client-work-offer','first-client-work-reply','first-client-work-dispatch'}
 
 
 def identifier(value):
@@ -130,6 +142,50 @@ def credential_request(store, principal, request):
         return db.execute(statement,args).fetchone()[0]
 
 
+def first_client_value(request, field):
+    value = request[field]
+    if field in ('start','business','scope') and value is None and request['operation'] == 'first-client-work-options':
+        return None
+    if field in ('target','start','business','scope','project','agreement','fieldProject','propertyProject','board'):
+        return UUID(identifier(value))
+    if field in ('revision','fieldRevision','propertyRevision'):
+        companion = {'revision':'project','fieldRevision':'fieldProject','propertyRevision':'propertyProject'}[field]
+        return project_revision(identifier(request[companion]),value)
+    if field == 'source' and value in ('crm','contracts','property-management'):
+        return value
+    if field == 'customer' and isinstance(value,str) and value.startswith('user:'):
+        identifier(value[5:])
+        return value
+    if field == 'version' and isinstance(value,str) and re.fullmatch(r'[1-9][0-9]{0,17}',value):
+        return int(value)
+    if field == 'accepted' and type(value) is bool:
+        return value
+    if field == 'proof' and isinstance(value,str) and re.fullmatch(r'[a-f0-9]{64}',value):
+        return value
+    if field in ('contract','document','shift'):
+        return visit_key(value)
+    if field in ('branch','pipeline') and value == '@primary':
+        return value
+    if field == 'branch':
+        return visit_key(value)
+    if field in ('pipeline','deal','book','property') and isinstance(value,str) and '\x00' not in value and 1 <= len(value.encode()) <= 240:
+        return value
+    if field in ('terms','instructions') and isinstance(value,str) and '\x00' not in value and 1 <= len(value.strip()) <= 1800:
+        return value.strip()
+    raise Denied('Review the client handoff form')
+
+
+def first_client_request(store, principal, request):
+    operation = request['operation']
+    fields = FIRST_CLIENT_FIELDS[operation]
+    exact(request,('resource','operation',*fields))
+    args = tuple(first_client_value(request,field) for field in fields)
+    statement = 'SELECT webos_field_service.'+operation.replace('-','_')+'('+','.join('%s' for _ in args)+')'
+    transaction = store.mutation if operation in FIRST_CLIENT_WRITES else store.tree
+    with transaction(principal) as db:
+        return db.execute(statement,args).fetchone()[0]
+
+
 def dispatch(store, principal, request):
     app = request.get('resource')
     operation = request.get('operation')
@@ -146,6 +202,8 @@ def dispatch(store, principal, request):
         return dispatch_project(store, principal, request, app='field-service')
     if operation in CREDENTIAL_COMMANDS:
         return credential_request(store,principal,request)
+    if operation in FIRST_CLIENT_FIELDS:
+        return first_client_request(store,principal,request)
     if operation not in VISIT_FIELDS:
         raise Denied('Unknown Field Service command')
     catalog = 'project' in request
@@ -153,7 +211,7 @@ def dispatch(store, principal, request):
     exact(request, ['resource','operation',*fields])
     with store.tree(principal) as db:
         if operation == 'visit-list':
-            return {'visits': db.execute('SELECT webos_field_service.my_visits()').fetchone()[0]}
+            return {'visits': db.execute('SELECT webos_field_service.first_client_work_visits()').fetchone()[0]}
         team = identifier(request['business'])
         accepted = revision(request['revision'])
         if operation == 'visit-complete':

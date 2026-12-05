@@ -1,0 +1,549 @@
+BEGIN;
+
+CREATE TABLE webos_field_service.client_start (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL,
+    scope uuid NOT NULL,
+    crm_source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    crm_owner text NOT NULL,
+    crm_item uuid NOT NULL,
+    pipeline text NOT NULL,
+    deal text NOT NULL,
+    customer text NOT NULL REFERENCES webos_identity.subject,
+    handed_off_by text NOT NULL REFERENCES webos_identity.subject,
+    handed_off_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    FOREIGN KEY(business,scope) REFERENCES webos_business.scope,
+    FOREIGN KEY(crm_owner,crm_item) REFERENCES webos_files.item,
+    UNIQUE(business,crm_owner,crm_item,pipeline,deal)
+);
+CREATE TABLE webos_field_service.client_agreement (
+    id uuid PRIMARY KEY,
+    start uuid NOT NULL REFERENCES webos_field_service.client_start,
+    source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    contract text NOT NULL,
+    document text NOT NULL,
+    digest text NOT NULL REFERENCES webos_files.content,
+    scope_text text NOT NULL CHECK(length(btrim(scope_text)) BETWEEN 1 AND 1800),
+    signed_by text NOT NULL REFERENCES webos_identity.subject,
+    issued_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE(start,source,contract,document)
+);
+CREATE INDEX client_agreement_by_start ON webos_field_service.client_agreement(start,issued_at DESC,id);
+CREATE TABLE webos_field_service.client_agreement_reply (
+    agreement uuid PRIMARY KEY REFERENCES webos_field_service.client_agreement,
+    request_id uuid NOT NULL UNIQUE,
+    signed_by text NOT NULL REFERENCES webos_identity.subject,
+    accepted boolean NOT NULL,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_field_service.client_first_visit (
+    start uuid PRIMARY KEY REFERENCES webos_field_service.client_start,
+    request_id uuid NOT NULL UNIQUE,
+    agreement uuid NOT NULL REFERENCES webos_field_service.client_agreement_reply,
+    property_source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    property_book text NOT NULL,
+    property_id text NOT NULL,
+    board uuid NOT NULL,
+    version bigint NOT NULL,
+    shift text NOT NULL,
+    field_origin bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    visit_revision bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    assignment uuid NOT NULL UNIQUE REFERENCES webos_field_service.visit_assignment,
+    instructions text NOT NULL CHECK(length(btrim(instructions)) BETWEEN 1 AND 1800),
+    dispatched_by text NOT NULL REFERENCES webos_identity.subject,
+    FOREIGN KEY(board,version) REFERENCES webos_shifts.staffing_publication
+);
+CREATE INDEX client_start_business_scope ON webos_field_service.client_start(business,scope);
+CREATE INDEX client_start_customer ON webos_field_service.client_start(customer);
+ALTER TABLE webos_field_service.client_start ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_field_service.client_agreement ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_field_service.client_agreement_reply ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_field_service.client_first_visit ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_field_service.start_client_actor(operation text) RETURNS text
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for(operation);
+BEGIN
+    IF NOT webos_files.app_available_to('field-service',who) THEN
+        RAISE EXCEPTION 'Field Service is unavailable' USING ERRCODE='42501';
+    END IF;
+    RETURN who;
+END $$;
+
+CREATE FUNCTION webos_field_service.start_client_permission(team uuid,site uuid,who text,duty text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT webos_business.owns(team,who) OR webos_business.allowed(team,site,who,duty)
+$$;
+
+CREATE FUNCTION webos_field_service.start_client_customer(team uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT EXISTS(SELECT FROM webos_business.affiliation f JOIN webos_identity.account a ON a.subject=f.person
+        WHERE (f.business,f.person,f.relationship)=(team,who,'customer') AND f.until_at IS NULL AND NOT a.disabled)
+$$;
+
+CREATE FUNCTION webos_field_service.start_client_access(target uuid,who text,access_kind text DEFAULT NULL)
+RETURNS webos_field_service.client_start LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE r webos_field_service.client_start; own boolean; review boolean; manage boolean;
+BEGIN
+    SELECT * INTO r FROM webos_field_service.client_start s WHERE s.id=target;
+    own:=r.customer=who AND webos_field_service.start_client_customer(r.business,who);
+    review:=webos_field_service.start_client_permission(r.business,r.scope,who,'review') AND who<>r.customer;
+    manage:=webos_field_service.start_client_permission(r.business,r.scope,who,'manage') AND who<>r.customer;
+    IF r.id IS NULL OR NOT coalesce(CASE access_kind
+        WHEN 'customer' THEN own WHEN 'review' THEN review WHEN 'manage' THEN manage
+        ELSE own OR review OR manage OR r.handed_off_by=who
+                  AND webos_field_service.start_client_permission(r.business,r.scope,who,'work') END,false) THEN
+        RAISE EXCEPTION 'Client handoff unavailable for this account and scope' USING ERRCODE='42501';
+    END IF;
+    RETURN r;
+END $$;
+
+CREATE FUNCTION webos_field_service.start_client_source(who text,team uuid,item_id uuid,expected text,format text)
+RETURNS webos_files.current_app_project LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE file webos_files.current_app_project;
+BEGIN
+    PERFORM webos_files.require_app_project(format,'read');
+    SELECT * INTO file FROM webos_files.current_app_project p WHERE (p.subject,p.id,p.codec)=(who,item_id,format);
+    IF file.id IS NULL OR file.id::text||'.'||file.ordinal IS DISTINCT FROM expected
+      OR EXISTS(SELECT FROM webos_teams.project p WHERE (p.owner_subject,p.item)=(who,item_id) AND p.business<>team)
+      OR EXISTS(SELECT FROM webos_teams.working_copy c WHERE (c.worker,c.item)=(who,item_id)) THEN
+        RAISE EXCEPTION 'Reopen the current original project in this business' USING ERRCODE='WF409';
+    END IF;
+    RETURN file;
+END $$;
+
+CREATE FUNCTION webos_field_service.start_client_deals(owner_id text,item_id uuid,edition bigint)
+RETURNS TABLE(pipeline text,deal text,details jsonb) LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH origin AS (SELECT webos_crm.read_native(owner_id,item_id,edition) AS doc),
+    books AS (
+        SELECT coalesce(nullif(doc#>>'{pipeline,id}',''),'@primary') AS key,doc->'backup' AS book FROM origin
+        UNION ALL SELECT x#>>'{pipeline,id}',x#>'{document,backup}'
+        FROM origin CROSS JOIN LATERAL jsonb_array_elements(coalesce(doc->'pipelines','[]')) x
+    )
+    SELECT b.key,d->>'id',jsonb_build_object('title',d->>'name','company',c->>'name','companyId',c->>'id',
+        'contact',contact.name,'firstName',split_part(contact.name,' ',1),
+        'lastName',ltrim(substr(contact.name,length(split_part(contact.name,' ',1))+1)),
+        'phone',nullif(p->>'phone',''),'email',nullif(p->>'email',''))
+    FROM books b CROSS JOIN LATERAL jsonb_array_elements(b.book->'deals') d
+    JOIN LATERAL jsonb_array_elements(b.book->'companies') c ON c->>'id'=d->>'companyId'
+    JOIN LATERAL jsonb_array_elements(b.book->'contacts') p ON p->>'id'=d->>'contactId'
+    CROSS JOIN LATERAL (SELECT btrim(p->>'name') AS name) contact
+    WHERE d->>'stage'='won' AND nullif(btrim(d->>'name'),'') IS NOT NULL AND nullif(btrim(c->>'name'),'') IS NOT NULL
+      AND nullif(contact.name,'') IS NOT NULL
+      AND coalesce(nullif(p->>'phone',''),nullif(p->>'email','')) IS NOT NULL
+$$;
+
+CREATE FUNCTION webos_field_service.start_client_sites(owner_id text,item_id uuid,edition bigint)
+RETURNS TABLE(book text,property text,details jsonb) LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH origin AS (SELECT webos_property.read_native(owner_id,item_id,edition) AS doc),
+    books AS (
+       SELECT 'main'::text AS key,doc->'collections' AS lists FROM origin WHERE doc->>'format'='property-management-backup'
+       UNION ALL SELECT p->>'id',p#>'{backup,collections}' FROM origin
+       CROSS JOIN LATERAL jsonb_array_elements(coalesce(doc->'books','[]')) p
+       WHERE doc->>'format'='property-management-portfolio'
+    )
+    SELECT books.key,p->>'id',jsonb_build_object('name',p->>'name','address',p->'address',
+        'addressText',concat_ws(', ',nullif(p#>>'{address,street}',''),nullif(p#>>'{address,street2}',''),
+            nullif(p#>>'{address,city}',''),nullif(p#>>'{address,state}',''),nullif(p#>>'{address,zip}',''),
+            nullif(p#>>'{address,country}','')))
+      FROM books CROSS JOIN LATERAL jsonb_array_elements(books.lists->'properties') p
+      WHERE p->>'active' IS DISTINCT FROM 'false' AND nullif(p->>'name','') IS NOT NULL
+        AND nullif(btrim(p#>>'{address,street}'),'') IS NOT NULL
+$$;
+
+CREATE FUNCTION webos_field_service.start_client_documents(file webos_files.current_app_project)
+RETURNS TABLE(contract text,document text,digest text,details jsonb)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT c.id::text,a.id::text,a.digest,jsonb_build_object('title',c.title,'name',split_part(a.path,'/',4),
+        'start',nullif(c.starts,''),'end',nullif(c.ends,''))
+    FROM webos_contracts.book b JOIN webos_contracts.contract c USING(book)
+    JOIN webos_contracts.attachment a ON (a.book,a.contract)=(c.book,c.id)
+    JOIN webos_files.content content ON content.digest=a.digest
+    WHERE (b.owner_subject,b.item,b.ordinal)=(file.subject,file.id,file.ordinal)
+      AND c.kind='service' AND c.status='active' AND c.attrs->>'deletedAt' IS NULL AND a.attrs->>'deletedAt' IS NULL
+      AND a.path ~* '\.pdf$' AND split_part(a.path,'/',4) ~ '^[^/\\[:cntrl:]]+$'
+      AND octet_length(content.bytes) BETWEEN 6 AND 4194304
+      AND substring(content.bytes FOR 5)=convert_to('%PDF-','UTF8')
+$$;
+
+CREATE FUNCTION webos_field_service.first_client_work_options(which text,target uuid,team uuid,site uuid,
+    project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('read'); file webos_files.current_app_project;
+    h webos_field_service.client_start;
+BEGIN
+    IF which='crm' THEN
+        IF NOT webos_field_service.start_client_permission(team,site,who,'work') THEN
+            RAISE EXCEPTION 'A worker authorized for this business scope must start the handoff' USING ERRCODE='42501';
+        END IF;
+        file:=webos_field_service.start_client_source(who,team,project_id,expected,'crm/1-json-1');
+        RETURN jsonb_build_object('deals',(SELECT coalesce(jsonb_agg(d.details||jsonb_build_object('deal',d.deal,'pipeline',d.pipeline)
+               ORDER BY d.details->>'title',d.pipeline,d.deal),'[]') FROM webos_field_service.start_client_deals(who,file.id,file.ordinal) d),
+            'customers',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+              FROM webos_identity.account a JOIN webos_business.affiliation f ON f.person=a.subject
+              WHERE f.business=team AND f.relationship='customer' AND f.until_at IS NULL AND NOT a.disabled AND a.subject<>who));
+    ELSIF which='contracts' THEN
+        h:=webos_field_service.start_client_access(target,who,'review');
+        file:=webos_field_service.start_client_source(who,h.business,project_id,expected,'contracts/1-json-1');
+        RETURN (SELECT coalesce(jsonb_agg(d.details||jsonb_build_object('contract',d.contract,'document',d.document,'sha256',d.digest)
+                     ORDER BY d.details->>'title',d.document),'[]') FROM webos_field_service.start_client_documents(file) d);
+    ELSIF which='property-management' THEN
+        h:=webos_field_service.start_client_access(target,who,'manage');
+        file:=webos_field_service.start_client_source(who,h.business,project_id,expected,'property-management/1-json-1');
+        RETURN (SELECT coalesce(jsonb_agg(p.details||jsonb_build_object('book',p.book,'property',p.property)
+                    ORDER BY p.details->>'name',p.book,p.property),'[]') FROM webos_field_service.start_client_sites(who,file.id,file.ordinal) p);
+    END IF;
+    RAISE EXCEPTION 'Choose a client handoff project' USING ERRCODE='22023';
+END $$;
+
+CREATE FUNCTION webos_field_service.first_client_work_submit(target uuid,team uuid,site uuid,project_id uuid,expected text,
+    pipeline_key text,deal_key text,customer_id text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('replace'); h webos_field_service.client_start;
+    file webos_files.current_app_project; source bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF NOT webos_field_service.start_client_permission(team,site,who,'work')
+      OR NOT EXISTS(SELECT FROM webos_business.scope s WHERE (s.business,s.id)=(team,site))
+      OR who=customer_id OR NOT webos_field_service.start_client_customer(team,customer_id) THEN
+        RAISE EXCEPTION 'Choose an accepted customer and a scope you work in' USING ERRCODE='42501';
+    END IF;
+    SELECT * INTO h FROM webos_field_service.client_start s WHERE s.id=target;
+    IF FOUND THEN
+        IF (h.business,h.scope,h.crm_owner,h.crm_item,h.pipeline,h.deal,h.customer) IS DISTINCT FROM
+            (team,site,who,project_id,pipeline_key,deal_key,customer_id)
+          OR NOT EXISTS(SELECT FROM webos_exchange.file_revision r WHERE r.revision=h.crm_source AND r.item::text||'.'||r.ordinal=expected) THEN
+            RAISE EXCEPTION 'That reference belongs to another opportunity' USING ERRCODE='WF409';
+        END IF;
+        RETURN jsonb_build_object('id',target);
+    END IF;
+    file:=webos_field_service.start_client_source(who,team,project_id,expected,'crm/1-json-1');
+    IF NOT EXISTS(SELECT FROM webos_field_service.start_client_deals(who,file.id,file.ordinal) d WHERE (d.pipeline,d.deal)=(pipeline_key,deal_key)) THEN
+        RAISE EXCEPTION 'A saved won deal with a company and reachable contact is required' USING ERRCODE='WF409';
+    END IF;
+    source:=webos_exchange.reference(who,file.id,file.ordinal);
+    INSERT INTO webos_field_service.client_start(id,business,scope,crm_source,crm_owner,crm_item,pipeline,deal,customer,handed_off_by)
+        VALUES(target,team,site,source,who,file.id,pipeline_key,deal_key,customer_id,who);
+    RETURN jsonb_build_object('id',target);
+END $$;
+
+CREATE FUNCTION webos_field_service.first_client_work_offer(target uuid,start_id uuid,project_id uuid,expected text,
+    contract_key text,document_key text,proof text,terms text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('replace'); h webos_field_service.client_start;
+    file webos_files.current_app_project; prior webos_field_service.client_agreement; source bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    h:=webos_field_service.start_client_access(start_id,who,'review');
+    SELECT * INTO prior FROM webos_field_service.client_agreement WHERE id=target;
+    IF FOUND THEN
+        IF (prior.start,prior.contract,prior.document,prior.digest,prior.scope_text,prior.signed_by)
+             IS DISTINCT FROM (h.id,contract_key,document_key,proof,terms,who)
+          OR NOT EXISTS(SELECT FROM webos_exchange.file_revision f WHERE f.revision=prior.source AND f.item::text||'.'||f.ordinal=expected) THEN
+            RAISE EXCEPTION 'That reference belongs to a different agreement edition' USING ERRCODE='WF409';
+        END IF;
+        RETURN jsonb_build_object('id',target);
+    END IF;
+    IF NOT webos_field_service.start_client_customer(h.business,h.customer) THEN
+        RAISE EXCEPTION 'The addressed customer is unavailable' USING ERRCODE='42501';
+    END IF;
+    IF EXISTS(SELECT FROM webos_field_service.client_agreement a LEFT JOIN webos_field_service.client_agreement_reply d ON d.agreement=a.id
+        WHERE a.start=h.id AND d.accepted IS DISTINCT FROM false) THEN
+        RAISE EXCEPTION 'This opportunity already has a pending or accepted agreement' USING ERRCODE='WF409';
+    END IF;
+    file:=webos_field_service.start_client_source(who,h.business,project_id,expected,'contracts/1-json-1');
+    IF NOT EXISTS(SELECT FROM webos_field_service.start_client_documents(file) x
+        WHERE (x.contract,x.document,x.digest)=(contract_key,document_key,proof)) THEN
+        RAISE EXCEPTION 'Choose the exact PDF from a saved active service agreement' USING ERRCODE='WF409';
+    END IF;
+    source:=webos_exchange.reference(who,file.id,file.ordinal);
+    INSERT INTO webos_field_service.client_agreement(id,start,source,contract,document,digest,scope_text,signed_by)
+        VALUES(target,h.id,source,contract_key,document_key,proof,terms,who);
+    RETURN jsonb_build_object('id',target);
+END $$;
+
+CREATE FUNCTION webos_field_service.first_client_work_pdf(start_id uuid,agreement_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('read'); h webos_field_service.client_start; original jsonb;
+BEGIN
+    h:=webos_field_service.start_client_access(start_id,who);
+    SELECT jsonb_build_object('name',split_part(a.path,'/',4),'sha256',g.digest,'data',encode(body.bytes,'base64')) INTO original
+    FROM webos_field_service.client_agreement g JOIN webos_exchange.file_revision f ON f.revision=g.source
+    JOIN webos_contracts.book b ON (b.owner_subject,b.item,b.ordinal)=(f.owner_subject,f.item,f.ordinal)
+    JOIN webos_contracts.attachment a ON (a.book,a.contract,a.id)=(b.book,g.contract,g.document)
+    JOIN webos_files.content body ON body.digest=g.digest
+    WHERE (g.start,g.id)=(h.id,agreement_id) AND (who=g.signed_by OR who=h.customer
+        OR webos_field_service.start_client_permission(h.business,h.scope,who,'review'));
+    IF original IS NULL THEN RAISE EXCEPTION 'Agreement PDF unavailable' USING ERRCODE='42501'; END IF;
+    RETURN original;
+END $$;
+
+CREATE FUNCTION webos_field_service.first_client_work_reply(start_id uuid,agreement_id uuid,target uuid,proof text,accept boolean)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('replace'); h webos_field_service.client_start;
+    g webos_field_service.client_agreement; d webos_field_service.client_agreement_reply;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    h:=webos_field_service.start_client_access(start_id,who,'customer');
+    SELECT * INTO g FROM webos_field_service.client_agreement a WHERE (a.start,a.id)=(h.id,agreement_id);
+    IF g.id IS NULL OR g.digest IS DISTINCT FROM proof THEN
+        RAISE EXCEPTION 'Review the exact service agreement before signing' USING ERRCODE='WF409';
+    END IF;
+    SELECT * INTO d FROM webos_field_service.client_agreement_reply a WHERE a.agreement=g.id;
+    IF FOUND THEN
+        IF d.accepted IS DISTINCT FROM accept THEN RAISE EXCEPTION 'This agreement already has a signed decision' USING ERRCODE='WF409'; END IF;
+    ELSE
+        INSERT INTO webos_field_service.client_agreement_reply(agreement,request_id,signed_by,accepted)
+            VALUES(g.id,target,who,accept) RETURNING * INTO d;
+    END IF;
+    RETURN jsonb_build_object('id',g.id,'accepted',d.accepted,'signedAt',d.signed_at);
+END $$;
+
+CREATE FUNCTION webos_field_service.start_client_roster(h webos_field_service.client_start)
+RETURNS TABLE(board uuid,version bigint,slot text,worker text,starts timestamptz,ends timestamptz,details jsonb)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT b.id,latest.version,row->>'id',p.worker,span.start_at,span.end_at,
+        jsonb_build_object('site',b.site_name,'date',row->>'date','start',row->>'start','end',row->>'end',
+            'zone',b.zone,'workerName',a.username,'rosterRevision',issue->>'revisionToken')
+    FROM webos_shifts.staffing_board b
+    CROSS JOIN LATERAL (SELECT max(t.version) AS version FROM webos_shifts.staffing_publication t WHERE t.board=b.id HAVING count(*)>0) latest
+    CROSS JOIN LATERAL webos_shifts.staffing_published(b,latest.version) AS issue
+    CROSS JOIN LATERAL jsonb_array_elements(issue->'rows') row
+    JOIN webos_shifts.staffing_person p ON (p.board,p.employee)=(b.id,row->>'assigneeId')
+    JOIN webos_teams.member m ON (m.business,m.subject,m.role)=(b.business,p.worker,'worker')
+    JOIN webos_identity.account a ON a.subject=p.worker AND NOT a.disabled
+    CROSS JOIN LATERAL (SELECT ((row->>'date')::date+(row->>'start')::time) AT TIME ZONE b.zone AS start_at,
+        (((row->>'date')::date+(row->>'end')::time)
+            +CASE WHEN row->>'end'<=row->>'start' THEN interval '1 day' ELSE interval '0 days' END) AT TIME ZONE b.zone AS end_at) span
+    WHERE (b.business,b.scope)=(h.business,h.scope) AND latest.version IS NOT NULL
+      AND b.week BETWEEN (statement_timestamp() AT TIME ZONE b.zone)::date-7 AND (statement_timestamp() AT TIME ZONE b.zone)::date+1
+      AND span.end_at>statement_timestamp() AND span.end_at<statement_timestamp()+interval '24 hours'
+      AND webos_teams.available_to(p.worker) AND webos_files.app_available_to('field-service',p.worker)
+      AND NOT EXISTS(SELECT FROM webos_field_service.client_first_visit f JOIN webos_field_service.visit_assignment assigned ON assigned.id=f.assignment
+           WHERE (f.board,f.shift)=(b.id,row->>'id') AND assigned.revoked_at IS NULL AND f.start<>h.id)
+$$;
+
+CREATE FUNCTION webos_field_service.first_client_work_roster(start_id uuid,field_item uuid,field_expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('read'); h webos_field_service.client_start;
+    file webos_files.current_app_project; doc jsonb;
+BEGIN
+    h:=webos_field_service.start_client_access(start_id,who,'manage');
+    file:=webos_field_service.start_client_source(who,h.business,field_item,field_expected,'field-service/1-json-1');
+    doc:=webos_field_service.read_fields(who,file.id,file.ordinal);
+    RETURN jsonb_build_object('shifts',(SELECT coalesce(jsonb_agg(r.details||jsonb_build_object('board',r.board,
+         'version',r.version::text,'shift',r.slot) ORDER BY r.starts,r.details->>'workerName'),'[]')
+         FROM webos_field_service.start_client_roster(h) r),
+      'branches',(SELECT jsonb_agg(jsonb_build_object('id',branch.key,'name',branch.profile->>'name','zone',branch.profile->>'zone'))
+         FROM ((SELECT '@primary'::text AS key,doc->'branch' AS profile)
+            UNION ALL SELECT branch#>>'{branch,id}',branch->'branch' FROM jsonb_array_elements(coalesce(doc->'branches','[]')) branch) branch));
+END $$;
+
+CREATE FUNCTION webos_field_service.start_client_add_job(doc jsonb,branch_key text,start_id uuid,deal jsonb,site jsonb,
+    assignment jsonb,terms text,instructions_text text) RETURNS jsonb
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE prefix text[]:=ARRAY[]::text[]; base text[]; lists jsonb; info jsonb; loc jsonb;
+    next_number bigint; profile jsonb; title_value text:=deal->>'title'; native_key text:=start_id::text;
+    wired_address jsonb:=site->'address'; stamp text:=webos_field_service.completion_stamp(clock_timestamp());
+    client_key text:=deal->>'nativeKey'; site_key text:=site->>'nativeKey'; prior jsonb; clients jsonb; locations jsonb;
+BEGIN
+    IF branch_key='@primary' THEN profile:=doc->'branch';
+    ELSE
+        SELECT ARRAY['branches',(n-1)::text,'document'],x->'branch' INTO prefix,profile
+        FROM jsonb_array_elements(coalesce(doc->'branches','[]')) WITH ORDINALITY b(x,n) WHERE x#>>'{branch,id}'=branch_key;
+        IF NOT FOUND THEN RAISE EXCEPTION 'Destination Field Service branch unavailable' USING ERRCODE='WF409'; END IF;
+    END IF;
+    IF profile->>'zone' IS DISTINCT FROM assignment->>'zone' THEN
+        RAISE EXCEPTION 'Select a Field Service branch in the published roster time zone' USING ERRCODE='WF409';
+    END IF;
+    base:=prefix||ARRAY['backup','collections'];
+    lists:=doc#>base;
+    IF EXISTS(SELECT FROM jsonb_array_elements(lists->'jobs') j WHERE j->>'id'=native_key) THEN
+        RAISE EXCEPTION 'This handoff identifier is already in the Field Service project' USING ERRCODE='WF409';
+    END IF;
+    SELECT 1+coalesce(max((j->>'number')::bigint),0) INTO next_number FROM jsonb_array_elements(lists->'jobs') j
+      WHERE j->>'number' ~ '^[0-9]{1,14}$';
+    loc:=jsonb_build_object('id',site_key,'label',site->>'name','name',site->>'name','street1',wired_address->>'street',
+        'street2',coalesce(wired_address->>'street2',''),'city',coalesce(wired_address->>'city',''),
+        'region',coalesce(wired_address->>'state',''),'postal',coalesce(wired_address->>'zip',''),'country',coalesce(wired_address->>'country',''));
+    SELECT c INTO prior FROM jsonb_array_elements(lists->'clients') c WHERE c->>'id'=client_key;
+    SELECT coalesce(jsonb_agg(p),'[]') INTO locations FROM jsonb_array_elements(prior->'properties') p WHERE p->>'id'<>site_key;
+    info:=coalesce(prior,'{}')||jsonb_build_object('id',client_key,'company',deal->>'company','useCompanyName',true,
+        'firstName',coalesce(deal->>'firstName',''),'lastName',coalesce(deal->>'lastName',''),
+        'phones',CASE WHEN deal->>'phone' IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(jsonb_build_object('label','Site contact','number',deal->>'phone')) END,
+        'emails',CASE WHEN deal->>'email' IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(jsonb_build_object('label','Site contact','address',deal->>'email')) END,
+        'properties',locations||jsonb_build_array(loc),'tags',coalesce(prior->'tags','[]'),'createdAt',coalesce(prior->>'createdAt',stamp),'updatedAt',stamp);
+    SELECT coalesce(jsonb_agg(CASE WHEN c->>'id'=client_key THEN info ELSE c END ORDER BY n),'[]') INTO clients
+    FROM jsonb_array_elements(lists->'clients') WITH ORDINALITY rows(c,n);
+    IF prior IS NULL THEN clients:=clients||jsonb_build_array(info); END IF;
+    lists:=jsonb_set(lists,ARRAY['clients'],clients);
+    lists:=jsonb_set(lists,ARRAY['jobs'],(lists->'jobs')||jsonb_build_array(jsonb_build_object(
+        'id',native_key,'number',next_number,'clientId',client_key,'propertyId',site_key,'title',title_value,
+        'instructions',instructions_text,'notes',terms,'items','[]'::jsonb,'assignees','[]'::jsonb,
+        'taxRate',0,'billing','on_completion','createdAt',stamp,'updatedAt',stamp,
+        'schedule',jsonb_build_object('start',assignment->>'date','repeat','none','startTime',assignment->>'start','endTime',assignment->>'end'),
+        'visits',jsonb_build_array(jsonb_build_object('id','first-visit','date',assignment->>'date','start',assignment->>'start',
+            'end',assignment->>'end','notes',instructions_text,'completedAt',NULL,'assignees','[]'::jsonb)))));
+    RETURN jsonb_set(doc,base,lists,false);
+END $$;
+
+CREATE FUNCTION webos_field_service.first_client_work_dispatch(start_id uuid,target uuid,agreement_id uuid,
+    property_item uuid,property_expected text,book_key text,property_key text,field_item uuid,field_expected text,branch_key text,
+    board_id uuid,version_no bigint,shift_id text,instructions_text text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('replace'); h webos_field_service.client_start;
+    prior webos_field_service.client_first_visit; agreement_row webos_field_service.client_agreement; contract_row record;
+    crm webos_exchange.file_revision; loc webos_files.current_app_project; dispatch_file webos_files.current_app_project;
+    crm_data jsonb; property_data jsonb; roster record; native record; accepted record; current_profile jsonb;
+    site_reference bigint; origin bigint; issue bigint; worker_assignment uuid;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    h:=webos_field_service.start_client_access(start_id,who,'manage');
+    PERFORM webos_teams.manager(h.business);
+    SELECT * INTO prior FROM webos_field_service.client_first_visit f WHERE f.start=h.id;
+    IF FOUND THEN
+        IF (prior.agreement,prior.property_book,prior.property_id,prior.board,prior.version,prior.shift,prior.instructions,prior.dispatched_by)
+           IS DISTINCT FROM (agreement_id,book_key,property_key,board_id,version_no,shift_id,instructions_text,who)
+          OR NOT EXISTS(SELECT FROM webos_exchange.file_revision f WHERE (f.revision,f.item,f.item::text||'.'||f.ordinal)=
+              (prior.property_source,property_item,property_expected))
+          OR NOT EXISTS(SELECT FROM webos_exchange.file_revision f JOIN webos_field_service.visit_assignment a ON a.id=prior.assignment
+              JOIN webos_field_service.visit_target t ON t.id=a.target WHERE (f.revision,f.item,f.item::text||'.'||f.ordinal,t.branch)=
+              (prior.field_origin,field_item,field_expected,branch_key)) THEN
+            RAISE EXCEPTION 'This opportunity already has a staffed first visit' USING ERRCODE='WF409';
+        END IF;
+        RETURN (SELECT jsonb_build_object('assignment',prior.assignment,'revision',f.item::text||'.'||f.ordinal)
+                  FROM webos_exchange.file_revision f WHERE f.revision=prior.visit_revision);
+    END IF;
+    SELECT a.* INTO agreement_row FROM webos_field_service.client_agreement a
+      JOIN webos_field_service.client_agreement_reply d ON d.agreement=a.id
+    WHERE (a.start,a.id,d.signed_by,d.accepted)=(h.id,agreement_id,h.customer,true);
+    IF NOT FOUND OR NOT webos_field_service.start_client_customer(h.business,h.customer) THEN
+        RAISE EXCEPTION 'The addressed customer must accept the service agreement before dispatch' USING ERRCODE='WF409';
+    END IF;
+    SELECT r.* INTO roster FROM webos_field_service.start_client_roster(h) r
+        WHERE (r.board,r.version,r.slot)=(board_id,version_no,shift_id);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Select a current staffed publication within 24 hours' USING ERRCODE='WF409'; END IF;
+    SELECT c.starts,c.ends INTO STRICT contract_row FROM webos_exchange.file_revision f
+    JOIN webos_contracts.book b ON (b.owner_subject,b.item,b.ordinal)=(f.owner_subject,f.item,f.ordinal)
+    JOIN webos_contracts.contract c ON (c.book,c.id)=(b.book,agreement_row.contract)
+    WHERE f.revision=agreement_row.source;
+    IF nullif(contract_row.starts,'')>roster.details->>'date' OR nullif(contract_row.ends,'')<roster.details->>'date' THEN
+        RAISE EXCEPTION 'The selected visit falls outside the accepted service agreement dates' USING ERRCODE='WF409';
+    END IF;
+    SELECT * INTO STRICT crm FROM webos_exchange.file_revision f WHERE f.revision=h.crm_source;
+    SELECT d.details INTO STRICT crm_data FROM webos_field_service.start_client_deals(crm.owner_subject,crm.item,crm.ordinal) d
+        WHERE (d.pipeline,d.deal)=(h.pipeline,h.deal);
+    loc:=webos_field_service.start_client_source(who,h.business,property_item,property_expected,'property-management/1-json-1');
+    SELECT p.details INTO property_data FROM webos_field_service.start_client_sites(who,loc.id,loc.ordinal) p
+        WHERE (p.book,p.property)=(book_key,property_key);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose the exact existing active property with an address' USING ERRCODE='WF409'; END IF;
+    dispatch_file:=webos_field_service.start_client_source(who,h.business,field_item,field_expected,'field-service/1-json-1');
+    SELECT * INTO STRICT native FROM webos_field_service.open_project(field_item,field_expected);
+    crm_data:=crm_data||jsonb_build_object('nativeKey','client-'||left(encode(sha256(convert_to(
+        jsonb_build_array(h.business,crm.owner_subject,crm.item,h.pipeline,crm_data->>'companyId')::text,'UTF8')),'hex'),40));
+    property_data:=property_data||jsonb_build_object('nativeKey','site-'||left(encode(sha256(convert_to(
+        jsonb_build_array(who,loc.id,book_key,property_key)::text,'UTF8')),'hex'),40));
+    current_profile:=webos_field_service.start_client_add_job(convert_from(native.body,'UTF8')::jsonb,branch_key,h.id,
+        crm_data,property_data,roster.details,agreement_row.scope_text,instructions_text);
+    SELECT * INTO STRICT accepted FROM webos_field_service.save_project(field_item,native.title,field_expected,convert_to(current_profile::text,'UTF8'));
+    worker_assignment:=webos_field_service.catalog_assign_visit(h.business,field_item,accepted.revision,branch_key,h.id::text,'first-visit',roster.worker,1440);
+    site_reference:=webos_exchange.reference(who,loc.id,loc.ordinal);
+    origin:=webos_exchange.reference(who,dispatch_file.id,dispatch_file.ordinal);
+    issue:=webos_exchange.reference(who,dispatch_file.id,split_part(accepted.revision,'.',2)::bigint);
+    INSERT INTO webos_field_service.client_first_visit(start,request_id,agreement,property_source,property_book,property_id,
+        board,version,shift,field_origin,visit_revision,assignment,instructions,dispatched_by)
+        VALUES(h.id,target,agreement_id,site_reference,book_key,property_key,board_id,version_no,shift_id,origin,issue,worker_assignment,instructions_text,who);
+    RETURN jsonb_build_object('assignment',worker_assignment,'revision',accepted.revision);
+END $$;
+
+CREATE FUNCTION webos_field_service.start_client_visit_details(work webos_field_service.client_first_visit) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object('assignment',work.assignment,'client',deal.details->>'company','contact',deal.details->>'contact',
+        'email',deal.details->>'email','phone',deal.details->>'phone','property',place.details->>'name','address',place.details->>'addressText',
+        'scope',g.scope_text,'instructions',work.instructions,'propertyRevision',pr.item::text||'.'||pr.ordinal,
+        'agreementRevision',agreement_ref.item::text||'.'||agreement_ref.ordinal,
+        'rosterRevision',staff.item::text||'.'||staff.ordinal,'fieldRevision',visit.item::text||'.'||visit.ordinal)
+    FROM webos_field_service.client_start h JOIN webos_exchange.file_revision crm ON crm.revision=h.crm_source
+    JOIN LATERAL webos_field_service.start_client_deals(crm.owner_subject,crm.item,crm.ordinal) deal ON (deal.pipeline,deal.deal)=(h.pipeline,h.deal)
+    JOIN webos_field_service.client_agreement g ON (g.start,g.id)=(h.id,work.agreement)
+    JOIN webos_exchange.file_revision agreement_ref ON agreement_ref.revision=g.source
+    JOIN webos_exchange.file_revision pr ON pr.revision=work.property_source
+    JOIN LATERAL webos_field_service.start_client_sites(pr.owner_subject,pr.item,pr.ordinal) place
+        ON (place.book,place.property)=(work.property_book,work.property_id)
+    JOIN webos_shifts.staffing_publication published ON (published.board,published.version)=(work.board,work.version)
+    JOIN webos_exchange.file_revision staff ON staff.revision=published.revision
+    JOIN webos_exchange.file_revision visit ON visit.revision=work.visit_revision
+    WHERE h.id=work.start
+$$;
+
+CREATE FUNCTION webos_field_service.first_client_work_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.start_client_actor('read');
+BEGIN
+    RETURN jsonb_build_object('scopes',(SELECT coalesce(jsonb_agg(jsonb_build_object('business',s.business,
+        'businessName',b.name,'scope',s.id,'name',s.name) ORDER BY b.name,s.name),'[]')
+        FROM webos_business.scope s JOIN webos_teams.business b ON b.id=s.business
+        WHERE webos_field_service.start_client_permission(s.business,s.id,who,'work')),
+    'handoffs',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',h.id,'title',deal.details->>'title','client',deal.details->>'company',
+            'scope',scope.name,'business',b.name,'crmRevision',f.item::text||'.'||f.ordinal,
+            'canOffer',entitled.review,'canDispatch',entitled.manage,'isCustomer',entitled.customer,
+            'agreement',CASE WHEN g.id IS NOT NULL THEN jsonb_build_object('id',g.id,'sha256',g.digest,'scope',g.scope_text,
+                'accepted',reply.accepted,'title',c.title,'revision',r.item::text||'.'||r.ordinal,
+                'canDownload',entitled.review OR entitled.customer) END,
+            'visit',CASE WHEN work.start IS NOT NULL AND NOT entitled.customer THEN webos_field_service.start_client_visit_details(work)
+              WHEN work.start IS NOT NULL THEN jsonb_build_object('scheduled',true) END) ORDER BY h.handed_off_at DESC,h.id),'[]')
+        FROM webos_field_service.client_start h JOIN webos_teams.business b ON b.id=h.business
+        JOIN webos_business.scope scope ON (scope.business,scope.id)=(h.business,h.scope)
+        JOIN webos_exchange.file_revision f ON f.revision=h.crm_source
+        JOIN LATERAL webos_field_service.start_client_deals(f.owner_subject,f.item,f.ordinal) deal ON (deal.pipeline,deal.deal)=(h.pipeline,h.deal)
+        CROSS JOIN LATERAL (SELECT who=h.customer AND webos_field_service.start_client_customer(h.business,who) AS customer,
+            who<>h.customer AND webos_field_service.start_client_permission(h.business,h.scope,who,'review') AS review,
+            who<>h.customer AND webos_field_service.start_client_permission(h.business,h.scope,who,'manage') AS manage) entitled
+        LEFT JOIN LATERAL (SELECT a.* FROM webos_field_service.client_agreement a WHERE a.start=h.id ORDER BY a.issued_at DESC,a.id LIMIT 1) g ON true
+        LEFT JOIN webos_field_service.client_agreement_reply reply ON reply.agreement=g.id
+        LEFT JOIN webos_exchange.file_revision r ON r.revision=g.source
+        LEFT JOIN webos_contracts.book book ON (book.owner_subject,book.item,book.ordinal)=(r.owner_subject,r.item,r.ordinal)
+        LEFT JOIN webos_contracts.contract c ON (c.book,c.id)=(book.book,g.contract)
+        LEFT JOIN webos_field_service.client_first_visit work ON work.start=h.id
+        WHERE entitled.customer OR entitled.review OR entitled.manage
+            OR (h.handed_off_by=who AND webos_field_service.start_client_permission(h.business,h.scope,who,'work'))));
+END $$;
+
+CREATE FUNCTION webos_field_service.first_client_work_visits() RETURNS jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT coalesce(jsonb_agg(v||
+        CASE WHEN w.start IS NOT NULL THEN jsonb_build_object('clientBrief',webos_field_service.start_client_visit_details(w))
+             ELSE '{}'::jsonb END ORDER BY n),'[]')
+    FROM jsonb_array_elements(webos_field_service.my_visits()) WITH ORDINALITY AS u(v,n)
+    LEFT JOIN webos_field_service.client_first_visit w ON w.assignment=(v->>'assignment')::uuid
+$$;
+
+REVOKE ALL ON FUNCTION webos_field_service.start_client_actor(text),webos_field_service.start_client_permission(uuid,uuid,text,text),
+    webos_field_service.start_client_customer(uuid,text),webos_field_service.start_client_access(uuid,text,text),
+    webos_field_service.start_client_source(text,uuid,uuid,text,text),
+    webos_field_service.start_client_deals(text,uuid,bigint),webos_field_service.start_client_sites(text,uuid,bigint),
+    webos_field_service.start_client_documents(webos_files.current_app_project),
+    webos_field_service.start_client_roster(webos_field_service.client_start),
+    webos_field_service.start_client_add_job(jsonb,text,uuid,jsonb,jsonb,jsonb,text,text),
+    webos_field_service.start_client_visit_details(webos_field_service.client_first_visit)
+FROM PUBLIC;
+REVOKE ALL ON FUNCTION webos_field_service.first_client_work_options(text,uuid,uuid,uuid,uuid,text),
+    webos_field_service.first_client_work_submit(uuid,uuid,uuid,uuid,text,text,text,text),
+    webos_field_service.first_client_work_offer(uuid,uuid,uuid,text,text,text,text,text),
+    webos_field_service.first_client_work_pdf(uuid,uuid),
+    webos_field_service.first_client_work_reply(uuid,uuid,uuid,text,boolean),
+    webos_field_service.first_client_work_dispatch(uuid,uuid,uuid,uuid,text,text,text,uuid,text,text,uuid,bigint,text,text),
+    webos_field_service.first_client_work_list(),webos_field_service.first_client_work_roster(uuid,uuid,text),
+    webos_field_service.first_client_work_visits()
+FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_field_service.first_client_work_options(text,uuid,uuid,uuid,uuid,text),
+    webos_field_service.first_client_work_submit(uuid,uuid,uuid,uuid,text,text,text,text),
+    webos_field_service.first_client_work_offer(uuid,uuid,uuid,text,text,text,text,text),
+    webos_field_service.first_client_work_pdf(uuid,uuid),
+    webos_field_service.first_client_work_reply(uuid,uuid,uuid,text,boolean),
+    webos_field_service.first_client_work_dispatch(uuid,uuid,uuid,uuid,text,text,text,uuid,text,text,uuid,bigint,text,text),
+    webos_field_service.first_client_work_list(),webos_field_service.first_client_work_roster(uuid,uuid,text),
+    webos_field_service.first_client_work_visits()
+TO :"files_role";
+
+COMMIT;

@@ -1,3 +1,5 @@
+import {clientVisitBrief} from './first-client-visits.mjs';
+
 function element(tag, text) {
   const node = document.createElement(tag);
   if (text !== undefined) node.textContent = text;
@@ -130,7 +132,8 @@ export function installWorkVisits(studio, context, signal, {vacancy,restoration,
       for (const visit of visits) {
         const item = element('li');
         item.append(element('p', [visit.businessName,visit.title,visit.date,visit.start,visit.end].filter(Boolean).join(' · ')));
-        if (visit.notes) item.append(element('p', visit.notes));
+        if (visit.clientBrief) item.append(clientVisitBrief(visit.clientBrief));
+        else if (visit.notes) item.append(element('p', visit.notes));
         if (inspections.has(visit.assignment)) {
           item.append(button(visit.acceptedRevision ? 'Review signed check' : 'Open property check', () => {
             dialog.addEventListener('close', () => vacancy.open(visit.assignment), {once:true});
