@@ -2,11 +2,13 @@
 
 import base64
 from decimal import Decimal
+import math
 import re
 from uuid import UUID
 
 from aiohttp import web
 from psycopg import Error
+from psycopg.types.json import Jsonb
 
 from webos_storage.policy import Denied, exact, parts
 from webos_storage.team_projects import dispatch_project
@@ -56,6 +58,21 @@ WORK_QUOTE_FIELDS = {
     'work-quote-draft': ('quote','project','revision'),
 }
 WORK_QUOTE_WRITES = {'work-quote-start','work-quote-offer','work-quote-extra','work-quote-decide','work-quote-draft'}
+
+
+VAN_STOCK_SOURCE = ('business', 'fieldProject', 'fieldRevision', 'stockProject', 'stockRevision')
+VAN_STOCK_FIELDS = {
+    'van-stock-list': (),
+    'van-stock-details': ('kit',),
+    'van-stock-options': VAN_STOCK_SOURCE,
+    'van-stock-plan': ('kit', *VAN_STOCK_SOURCE, 'assignment', 'keeper', 'warehouse', 'van', 'lines'),
+    'van-stock-issue': ('kit',),
+    'van-stock-install': ('kit', 'amounts'),
+    'van-stock-return': ('kit',),
+    'van-stock-cancel': ('kit',),
+    'van-stock-invoice': ('kit', 'project', 'revision'),
+}
+VAN_STOCK_WRITES = VAN_STOCK_FIELDS.keys() - {'van-stock-list', 'van-stock-details', 'van-stock-options'}
 
 
 def identifier(value):
@@ -232,6 +249,59 @@ def work_quote_request(store, principal, request):
         return db.execute(statement,args).fetchone()[0]
 
 
+def van_stock_quantity(value, minimum):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise Denied('Enter a quantity with up to three decimal places')
+    if not minimum <= value <= 9007199254740 or not math.isfinite(value) or value != round(value, 3):
+        raise Denied('Enter a quantity with up to three decimal places')
+    return value
+
+
+def van_stock_value(request, field):
+    value = request[field]
+    if field in ('kit', 'business', 'fieldProject', 'stockProject', 'project', 'assignment'):
+        return UUID(identifier(value))
+    if field in ('fieldRevision', 'stockRevision', 'revision'):
+        source = {'fieldRevision':'fieldProject','stockRevision':'stockProject','revision':'project'}[field]
+        if revision(value).split('.')[0] == identifier(request[source]):
+            return value
+    if field == 'keeper' and isinstance(value, str) and value.startswith('user:'):
+        identifier(value[5:])
+        return value
+    if field in ('warehouse', 'van'):
+        return visit_key(value)
+    if field == 'amounts' and isinstance(value, list) and 1 <= len(value) <= 100:
+        return Jsonb([van_stock_quantity(amount, 0) for amount in value])
+    if field == 'lines' and isinstance(value, list) and 1 <= len(value) <= 100:
+        result = []
+        for line in value:
+            if not isinstance(line, dict):
+                raise Denied('Choose a saved job line, stock item and quantity')
+            exact(line, ('product', 'jobLine', 'quantity'))
+            result.append({'product':visit_key(line['product']), 'jobLine':visit_key(line['jobLine']),
+                           'quantity':van_stock_quantity(line['quantity'], .001)})
+        if len({row['product'] for row in result}) != len(result) or len({row['jobLine'] for row in result}) != len(result):
+            raise Denied('Select each stock item and job line once')
+        return Jsonb(result)
+    raise Denied('Review the parts handoff')
+
+
+def van_stock_request(store, principal, request):
+    if principal.kind != 'registered':
+        raise Denied('Sign in for van stock')
+    operation = request['operation']
+    fields = VAN_STOCK_FIELDS[operation]
+    exact(request, ('resource','operation',*fields))
+    args = tuple(van_stock_value(request, field) for field in fields)
+    command = 'SELECT webos_field_service.' + operation.replace('-', '_') + '(' + ','.join('%s' for _ in args) + ')'
+    transaction = store.mutation if operation in VAN_STOCK_WRITES else store.tree
+    with transaction(principal) as db:
+        result = db.execute(command,args).fetchone()[0]
+    if operation in ('van-stock-issue','van-stock-install','van-stock-return','van-stock-invoice') and store.on_project_activity:
+        store.on_project_activity(principal)
+    return result
+
+
 def dispatch(store, principal, request):
     app = request.get('resource')
     operation = request.get('operation')
@@ -252,6 +322,8 @@ def dispatch(store, principal, request):
         return first_client_request(store,principal,request)
     if operation in WORK_QUOTE_FIELDS:
         return work_quote_request(store,principal,request)
+    if operation in VAN_STOCK_FIELDS:
+        return van_stock_request(store,principal,request)
     if operation not in VISIT_FIELDS:
         raise Denied('Unknown Field Service command')
     catalog = 'project' in request

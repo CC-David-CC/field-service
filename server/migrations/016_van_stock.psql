@@ -1,0 +1,615 @@
+BEGIN;
+
+CREATE TABLE webos_field_service.van_stock (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL REFERENCES webos_business.workspace,
+    manager text NOT NULL REFERENCES webos_identity.subject,
+    warehouse_worker text NOT NULL REFERENCES webos_identity.subject,
+    technician text NOT NULL REFERENCES webos_identity.subject,
+    assignment uuid NOT NULL REFERENCES webos_field_service.visit_assignment,
+    field_basis bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    stock_basis bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    stockroom uuid NOT NULL,
+    warehouse text NOT NULL,
+    warehouse_name text NOT NULL,
+    van text NOT NULL,
+    van_name text NOT NULL,
+    job_title text NOT NULL,
+    job_day date NOT NULL,
+    zone text NOT NULL,
+    currency text NOT NULL CHECK(currency ~ '^[A-Z]{3}$'),
+    customer jsonb NOT NULL,
+    plan_lines jsonb NOT NULL,
+    planned_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    canceled_at timestamptz,
+    issued_at timestamptz,
+    installed_at timestamptz,
+    returned_at timestamptz,
+    issue_revision bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    install_revision bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    return_revision bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    FOREIGN KEY(manager,stockroom) REFERENCES webos_files.item,
+    CHECK(warehouse<>van AND warehouse_worker<>technician),
+    CHECK(canceled_at IS NULL OR issued_at IS NULL)
+);
+CREATE UNIQUE INDEX van_stock_assignment ON webos_field_service.van_stock(assignment) WHERE canceled_at IS NULL;
+CREATE INDEX van_stock_room ON webos_field_service.van_stock(manager,stockroom) WHERE issued_at IS NOT NULL AND returned_at IS NULL;
+CREATE INDEX van_stock_warehouse ON webos_field_service.van_stock(warehouse_worker);
+CREATE INDEX van_stock_technician ON webos_field_service.van_stock(technician);
+
+CREATE TABLE webos_field_service.van_stock_line (
+    kit uuid NOT NULL REFERENCES webos_field_service.van_stock,
+    position integer NOT NULL,
+    product text NOT NULL,
+    sku text NOT NULL,
+    label text NOT NULL,
+    unit text NOT NULL,
+    track_expiry boolean NOT NULL,
+    job_line text NOT NULL,
+    bill_label text NOT NULL,
+    rate_cents bigint NOT NULL CHECK(rate_cents>=0),
+    allocated bigint NOT NULL CHECK(allocated>0),
+    installed bigint CHECK(installed BETWEEN 0 AND allocated),
+    issued_lots jsonb,
+    installed_lots jsonb,
+    PRIMARY KEY(kit,position),
+    UNIQUE(kit,product),
+    UNIQUE(kit,job_line)
+);
+CREATE TABLE webos_field_service.van_stock_bill (
+    kit uuid PRIMARY KEY REFERENCES webos_field_service.van_stock,
+    owner_subject text NOT NULL REFERENCES webos_identity.subject,
+    book uuid NOT NULL,
+    bill text NOT NULL,
+    number text NOT NULL,
+    client text NOT NULL,
+    lines jsonb NOT NULL,
+    draft bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    issued bigint REFERENCES webos_exchange.file_revision,
+    UNIQUE(owner_subject,book,bill)
+);
+ALTER TABLE webos_field_service.van_stock ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_field_service.van_stock_line ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_field_service.van_stock_bill ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_field_service.van_stock_actor(op text) RETURNS text
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for(op);
+BEGIN
+    IF NOT (webos_files.app_available_to('field-service',who) OR webos_files.app_available_to('inventory',who)) THEN
+        RAISE EXCEPTION 'Sign in for Field Service or Inventory' USING ERRCODE='42501';
+    END IF;
+    RETURN who;
+END $$;
+
+CREATE FUNCTION webos_field_service.van_stock_roles(k webos_field_service.van_stock,who text) RETURNS text[]
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+BEGIN
+    RETURN array_remove(ARRAY[
+      CASE WHEN k.manager=who AND webos_field_service.start_client_permission(k.business,k.business,who,'manage')
+           AND webos_files.app_available_to('field-service',who) THEN 'manager' END,
+      CASE WHEN k.warehouse_worker=who AND webos_inventory.branch_transfer_worker(k.business,who) THEN 'warehouse' END,
+      CASE WHEN k.technician=who AND webos_files.app_available_to('field-service',who) THEN 'technician' END
+    ],NULL);
+END $$;
+
+CREATE FUNCTION webos_field_service.van_stock_access(wanted uuid,who text,duty text) RETURNS webos_field_service.van_stock
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE k webos_field_service.van_stock; grants text[];
+BEGIN
+    SELECT * INTO k FROM webos_field_service.van_stock WHERE id=wanted;
+    grants:=webos_field_service.van_stock_roles(k,who);
+    IF k.id IS NULL OR cardinality(grants)=0 OR (duty IS NOT NULL AND NOT duty=ANY(grants)) THEN
+        RAISE EXCEPTION 'This parts handoff is unavailable to your account' USING ERRCODE='42501';
+    END IF;
+    RETURN k;
+END $$;
+
+CREATE FUNCTION webos_field_service.van_stock_state(k webos_field_service.van_stock) RETURNS text
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT CASE WHEN k.canceled_at IS NOT NULL THEN 'canceled' WHEN k.returned_at IS NOT NULL THEN 'reconciled'
+    WHEN k.installed_at IS NOT NULL THEN 'return' WHEN k.issued_at IS NOT NULL THEN 'issued' ELSE 'planned' END
+$$;
+
+CREATE FUNCTION webos_field_service.van_stock_visits(who text,item uuid,edition bigint,team uuid)
+RETURNS TABLE(assignment uuid,worker text,worker_name text,title text,service_day date,zone text,currency text,
+    customer jsonb,items jsonb) LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH source AS (SELECT webos_field_service.read_fields(who,item,edition) AS doc)
+    SELECT a.id,a.worker,u.username,v.title,v.scheduled::date,coalesce(b.profile->>'zone','UTC'),
+        coalesce(b.book#>>'{backup,settings,currency}','USD'),
+        jsonb_build_object('id','van-client-'||left(encode(sha256(convert_to(jsonb_build_array(item,b.branch,c->>'id')::text,'UTF8')),'hex'),28),
+          'name',coalesce(nullif(btrim(c->>'company'),''),nullif(btrim(concat_ws(' ',c->>'firstName',c->>'lastName')),''),nullif(c->>'name','')),
+          'email',nullif(c->>'email','')),
+        (SELECT coalesce(jsonb_agg(jsonb_build_object('id',x->>'id','name',x->>'name','rate',(x->>'unitPrice')::numeric/100,
+               'quantity',(x->>'qty')::numeric)),'[]') FROM jsonb_array_elements(j->'items') x
+         WHERE nullif(x->>'id','') IS NOT NULL AND nullif(btrim(x->>'name'),'') IS NOT NULL AND
+            jsonb_typeof(x->'unitPrice')='number' AND (x->>'unitPrice')::numeric BETWEEN 0 AND 9007199254740991
+            AND (x->>'unitPrice')::numeric=trunc((x->>'unitPrice')::numeric)
+            AND jsonb_typeof(x->'qty')='number' AND (x->>'qty')::numeric>0)
+    FROM source CROSS JOIN LATERAL webos_field_service.saved_visits(source.doc) v
+    JOIN webos_field_service.visit_target t ON (t.owner_subject,t.item,t.branch,t.job,t.visit)=(who,item,v.branch,v.job,v.visit)
+    JOIN webos_field_service.visit_assignment a ON (a.target,a.business,a.schedule_digest)=(t.id,team,v.schedule_digest)
+    JOIN webos_identity.account u ON (u.subject,u.disabled)=(a.worker,false)
+    CROSS JOIN LATERAL webos_field_service.branches(source.doc) b
+    CROSS JOIN LATERAL jsonb_array_elements(b.book#>'{backup,collections,jobs}') j
+    CROSS JOIN LATERAL jsonb_array_elements(b.book#>'{backup,collections,clients}') c
+    WHERE (b.branch,j->>'id',c->>'id')=(v.branch,v.job,j->>'clientId') AND v.ready AND a.revoked_at IS NULL
+      AND a.expires_at>clock_timestamp() AND coalesce(c->>'archived','false')<>'true'
+      AND NOT EXISTS(SELECT FROM webos_field_service.visit_receipt r WHERE r.assignment=a.id)
+$$;
+
+CREATE FUNCTION webos_field_service.van_stock_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.van_stock_actor('read');
+BEGIN
+    RETURN jsonb_build_object(
+      'businesses',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'name',b.name) ORDER BY b.name),'[]')
+        FROM webos_teams.business b WHERE webos_files.app_available_to('field-service',who)
+        AND webos_inventory.replenish_buyer(b.id,who)),
+      'kits',(SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.planned_at DESC,x.id),'[]') FROM (
+        SELECT k.id,k.job_title AS title,k.job_day AS day,k.van_name AS van,k.planned_at,
+               webos_field_service.van_stock_state(k) AS state
+        FROM webos_field_service.van_stock k WHERE who IN (k.manager,k.warehouse_worker,k.technician)
+            AND cardinality(webos_field_service.van_stock_roles(k,who))>0 ORDER BY k.planned_at DESC,k.id LIMIT 100) x));
+END $$;
+
+CREATE FUNCTION webos_field_service.van_stock_details(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.van_stock_actor('read'); k webos_field_service.van_stock;
+    grants text[];
+BEGIN
+    k:=webos_field_service.van_stock_access(wanted,who,NULL);
+    grants:=webos_field_service.van_stock_roles(k,who);
+    RETURN jsonb_build_object('id',k.id,'title',k.job_title,'day',k.job_day,'assignment',k.assignment,'currency',k.currency,
+      'recoverable',k.issue_revision IS NOT NULL AND k.install_revision IS NULL AND k.return_revision IS NULL
+        AND EXISTS(SELECT FROM webos_field_service.visit_assignment a WHERE a.id=k.assignment
+            AND (a.revoked_at IS NOT NULL OR a.expires_at<=clock_timestamp())),
+      'warehouse',k.warehouse_name,'van',k.van_name,'state',webos_field_service.van_stock_state(k),'roles',grants,
+      'technician',(SELECT username FROM webos_identity.account WHERE subject=k.technician),
+      'warehouseWorker',(SELECT username FROM webos_identity.account WHERE subject=k.warehouse_worker),
+      'completion',(SELECT i.token FROM webos_field_service.visit_receipt v JOIN webos_exchange.revision_info i ON i.revision=v.accepted
+        WHERE v.assignment=k.assignment),
+      'revisions',(SELECT jsonb_object_agg(r.phase,i.token) FROM (VALUES ('planned',k.stock_basis),('job',k.field_basis),
+        ('issued',k.issue_revision),('installed',k.install_revision),('returned',k.return_revision)) r(phase,revision)
+        LEFT JOIN webos_exchange.revision_info i USING(revision)),
+      'lines',(SELECT jsonb_agg(jsonb_build_object('product',l.product,'sku',l.sku,'name',l.label,'unit',l.unit,
+        'allocated',trim_scale(l.allocated/1000.0),'installed',trim_scale(l.installed/1000.0),
+        'inVan',CASE WHEN k.issued_at IS NULL OR k.returned_at IS NOT NULL THEN 0
+                     ELSE trim_scale((l.allocated-coalesce(l.installed,0))/1000.0) END,
+        'returned',CASE WHEN k.return_revision IS NULL THEN 0 ELSE trim_scale((l.allocated-coalesce(l.installed,0))/1000.0) END,
+        'rate',CASE WHEN 'manager'=ANY(grants) THEN trim_scale(l.rate_cents/100.0) END
+        ) ORDER BY l.position) FROM webos_field_service.van_stock_line l WHERE l.kit=k.id),
+      'customer',CASE WHEN 'manager'=ANY(grants) THEN k.customer->>'name' END,
+      'invoice',CASE WHEN 'manager'=ANY(grants) THEN (
+        SELECT jsonb_build_object('id',b.bill,'number',b.number,'book',b.book,'lines',b.lines,'draft',d.token,'issued',i.token,
+             'partsSubtotal',trim_scale((SELECT net FROM webos_invoice.amounts(jsonb_build_object('items',b.lines)))/100.0),
+             'status',current_bill.body->>'status')
+        FROM webos_field_service.van_stock_bill b JOIN webos_exchange.revision_info d ON d.revision=b.draft
+        LEFT JOIN webos_exchange.revision_info i ON i.revision=b.issued
+        LEFT JOIN webos_files.current_app_project f ON (f.subject,f.id)=(b.owner_subject,b.book)
+        LEFT JOIN LATERAL webos_invoice.documents(CASE WHEN f.id IS NOT NULL
+             THEN webos_invoice.read_native(f.subject,f.id,f.ordinal) END) current_bill
+           ON current_bill.body->>'id'=b.bill WHERE b.kit=k.id) END);
+END $$;
+
+CREATE FUNCTION webos_field_service.van_stock_options(team uuid,field_id uuid,field_revision text,stock_id uuid,stock_revision text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.van_stock_actor('read'); f webos_field_service.active_project;
+    s webos_files.current_app_project; data jsonb;
+BEGIN
+    f:=webos_field_service.project_for_manager(team,NULL,field_id,field_revision);
+    s:=webos_inventory.replenish_book(team,who,stock_id,stock_revision);
+    data:=webos_inventory.read_native(s.subject,s.id,s.ordinal)#>'{backup,data}';
+    RETURN jsonb_build_object('locations',data->'locations',
+      'assignments',(SELECT coalesce(jsonb_agg(to_jsonb(v) ORDER BY v.service_day,v.title),'[]')
+        FROM webos_field_service.van_stock_visits(who,f.id,f.ordinal,team) v
+        WHERE v.items<>'[]' AND v.customer->>'name' IS NOT NULL
+          AND NOT EXISTS(SELECT FROM webos_field_service.van_stock k WHERE k.assignment=v.assignment AND k.canceled_at IS NULL)),
+      'products',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',p->'id','name',p->'name','sku',p->'sku',
+          'unit',p->'unit','stock',p->'stock') ORDER BY p->>'name'),'[]') FROM jsonb_array_elements(data->'products') p
+        WHERE p->'archived' IS DISTINCT FROM 'true' AND p->>'kit' IS DISTINCT FROM 'sell'
+          AND nullif(p->>'sku','') IS NOT NULL AND p->'stock'<>'{}'),
+      'workers',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+        FROM (SELECT person AS subject FROM webos_business.appointment
+                WHERE business=team AND scope=team AND duty='work' AND until_at IS NULL
+              UNION SELECT owner FROM webos_business.ownership WHERE business=team AND until_at IS NULL) w
+        JOIN webos_identity.account a USING(subject) WHERE NOT a.disabled AND webos_files.app_available_to('inventory',a.subject)));
+END $$;
+
+CREATE FUNCTION webos_field_service.van_stock_plan(wanted uuid,team uuid,field_id uuid,field_revision text,
+    stock_id uuid,stock_revision text,assignment_id uuid,keeper text,from_location text,van_location text,items jsonb)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.van_stock_actor('replace'); f webos_field_service.active_project;
+    s webos_files.current_app_project; existing webos_field_service.van_stock; v record;
+    data jsonb; src jsonb; dst jsonb; item record; product jsonb; priced jsonb; quantity bigint; cents bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF NOT webos_inventory.replenish_buyer(team,who) OR NOT webos_inventory.branch_transfer_worker(team,keeper) THEN
+        RAISE EXCEPTION 'Choose the business and its warehouse storekeeper' USING ERRCODE='42501'; END IF;
+    SELECT * INTO existing FROM webos_field_service.van_stock WHERE id=wanted;
+    IF FOUND THEN
+        IF (existing.manager,existing.business,existing.stockroom,existing.assignment,existing.warehouse_worker,
+          existing.warehouse,existing.van,existing.plan_lines,
+          (SELECT token FROM webos_exchange.revision_info WHERE revision=existing.field_basis),
+          (SELECT token FROM webos_exchange.revision_info WHERE revision=existing.stock_basis))
+          IS DISTINCT FROM (who,team,stock_id,assignment_id,keeper,from_location,van_location,items,field_revision,stock_revision) THEN
+            RAISE EXCEPTION 'This identifier already records another parts handoff' USING ERRCODE='WF409';
+        END IF;
+        RETURN webos_field_service.van_stock_details(wanted);
+    END IF;
+    f:=webos_field_service.project_for_manager(team,NULL,field_id,field_revision);
+    s:=webos_inventory.replenish_book(team,who,stock_id,stock_revision);
+    SELECT * INTO v FROM webos_field_service.van_stock_visits(who,f.id,f.ordinal,team) a WHERE a.assignment=assignment_id;
+    IF NOT FOUND OR keeper=v.worker OR v.customer->>'name' IS NULL THEN
+        RAISE EXCEPTION 'Choose an assigned visit and its separate warehouse storekeeper' USING ERRCODE='WF409'; END IF;
+    data:=webos_inventory.read_native(s.subject,s.id,s.ordinal)#>'{backup,data}';
+    SELECT l INTO src FROM jsonb_array_elements(data->'locations') l WHERE l->>'id'=from_location;
+    SELECT l INTO dst FROM jsonb_array_elements(data->'locations') l WHERE l->>'id'=van_location;
+    IF src IS NULL OR dst IS NULL OR src->>'name'=dst->>'name' OR data#>>'{settings,currency}'<>v.currency THEN
+        RAISE EXCEPTION 'Choose distinct warehouse and van locations with the job currency' USING ERRCODE='22023'; END IF;
+    IF jsonb_typeof(items) IS DISTINCT FROM 'array' OR jsonb_array_length(items) NOT BETWEEN 1 AND 100 THEN
+        RAISE EXCEPTION 'Choose the job parts to issue' USING ERRCODE='22023'; END IF;
+    PERFORM webos_teams.bind_app_project(team,s.id,stock_revision,'inventory/1-json-1');
+    INSERT INTO webos_field_service.van_stock(id,business,manager,warehouse_worker,technician,assignment,field_basis,stock_basis,stockroom,
+        warehouse,warehouse_name,van,van_name,job_title,job_day,zone,currency,customer,plan_lines)
+    VALUES(wanted,team,who,keeper,v.worker,assignment_id,webos_exchange.reference(who,f.id,f.ordinal),
+        webos_exchange.reference(who,s.id,s.ordinal),s.id,from_location,src->>'name',van_location,dst->>'name',
+        v.title,v.service_day,v.zone,v.currency,v.customer,items);
+    FOR item IN SELECT value,n FROM jsonb_array_elements(items) WITH ORDINALITY a(value,n) LOOP
+        SELECT p INTO product FROM jsonb_array_elements(data->'products') p WHERE p->>'id'=item.value->>'product'
+            AND p->'archived' IS DISTINCT FROM 'true' AND p->>'kit' IS DISTINCT FROM 'sell' AND nullif(p->>'sku','') IS NOT NULL;
+        SELECT p INTO priced FROM jsonb_array_elements(v.items) p WHERE p->>'id'=item.value->>'jobLine';
+        IF product IS NULL OR priced IS NULL THEN RAISE EXCEPTION 'Select an inventory part and its saved job price' USING ERRCODE='22023'; END IF;
+        quantity:=webos_inventory.units(item.value->'quantity',product->>'unit'='each');
+        cents:=webos_invoice.minor_units(priced->'rate',v.currency);
+        IF quantity<=0 OR quantity>coalesce((product->'stock'->>from_location)::numeric,0)*1000
+           OR quantity>(priced->>'quantity')::numeric*1000 THEN
+            RAISE EXCEPTION 'The issue exceeds the available stock or agreed job quantity' USING ERRCODE='WF409'; END IF;
+        INSERT INTO webos_field_service.van_stock_line(kit,position,product,sku,label,unit,track_expiry,job_line,bill_label,rate_cents,allocated)
+        VALUES(wanted,item.n,product->>'id',product->>'sku',product->>'name',product->>'unit',(product->>'trackExpiry')::boolean,
+            priced->>'id',priced->>'name',cents,quantity);
+    END LOOP;
+    PERFORM webos_field_service.van_stock_check_native_charge(wanted,webos_field_service.read_fields(f.subject,f.id,f.ordinal));
+    RETURN webos_field_service.van_stock_details(wanted);
+END $$;
+
+-- Native invoices for the same job may carry other charges. The part lines
+-- attached to this visit are issued by the managed Invoicing handoff.
+CREATE FUNCTION webos_field_service.van_stock_check_native_charge(wanted uuid,doc jsonb) RETURNS void
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+BEGIN
+    IF EXISTS(SELECT FROM webos_field_service.van_stock k JOIN webos_field_service.visit_assignment a ON a.id=k.assignment
+        JOIN webos_field_service.visit_target t ON t.id=a.target
+        JOIN webos_field_service.branches(doc) b ON b.branch=t.branch
+        JOIN webos_field_service.van_stock_line l ON l.kit=k.id
+        CROSS JOIN LATERAL jsonb_array_elements(b.book#>'{backup,collections,invoices}') inv(invoice)
+        CROSS JOIN LATERAL jsonb_array_elements(invoice->'items') picked(billed_line)
+        WHERE k.id=wanted AND invoice->>'status' IS DISTINCT FROM 'void'
+          AND (invoice->'jobIds') ? t.job
+          AND (coalesce(nullif(invoice->'visitIds','null'),'[]')='[]' OR (invoice->'visitIds') ? t.visit)
+          AND lower(btrim(billed_line->>'name'))=lower(btrim(l.bill_label))) THEN
+        RAISE EXCEPTION 'Bill the managed part lines through Van stock' USING ERRCODE='WF409';
+    END IF;
+END $$;
+
+CREATE FUNCTION webos_field_service.van_stock_protect_field() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE item record; doc jsonb;
+BEGIN
+    FOR item IN SELECT k.id FROM webos_field_service.van_stock k
+        JOIN webos_field_service.visit_assignment a ON a.id=k.assignment
+        JOIN webos_field_service.visit_target t ON t.id=a.target
+        WHERE (t.owner_subject,t.item)=(NEW.subject,NEW.id) AND k.canceled_at IS NULL LOOP
+        IF doc IS NULL THEN doc:=webos_field_service.read_fields(NEW.subject,NEW.id,NEW.ordinal); END IF;
+        PERFORM webos_field_service.van_stock_check_native_charge(item.id,doc);
+    END LOOP;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER field_service_van_stock_protect_field AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='field-service/1-json-1') EXECUTE FUNCTION webos_field_service.van_stock_protect_field();
+
+CREATE FUNCTION webos_field_service.van_stock_open_visit(k webos_field_service.van_stock) RETURNS void
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+BEGIN
+    IF NOT EXISTS(SELECT FROM webos_field_service.visit_assignment a JOIN webos_field_service.visit_target t ON t.id=a.target
+        JOIN webos_field_service.active_project f ON (f.subject,f.id)=(t.owner_subject,t.item)
+        CROSS JOIN LATERAL webos_field_service.saved_visits(webos_field_service.read_fields(f.subject,f.id,f.ordinal)) v
+        WHERE a.id=k.assignment AND a.revoked_at IS NULL AND a.expires_at>clock_timestamp() AND v.ready
+          AND (v.branch,v.job,v.visit,v.schedule_digest)=(t.branch,t.job,t.visit,a.schedule_digest)) THEN
+        RAISE EXCEPTION 'The original assigned visit must be active' USING ERRCODE='WF409';
+    END IF;
+END $$;
+
+CREATE FUNCTION webos_field_service.van_stock_lot_difference(original jsonb,used jsonb) RETURNS jsonb
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    WITH amounts AS (
+        SELECT l->>'date' AS expiry,(l->>'qty')::numeric AS amount FROM jsonb_array_elements(coalesce(original,'[]')) l
+        UNION ALL SELECT l->>'date',-(l->>'qty')::numeric FROM jsonb_array_elements(coalesce(used,'[]')) l
+    ), totals AS (SELECT expiry,sum(amount) AS quantity FROM amounts GROUP BY expiry)
+    SELECT CASE WHEN coalesce(min(quantity),0)<0 THEN NULL
+        ELSE coalesce(jsonb_agg(jsonb_build_object('date',expiry,'qty',trim_scale(quantity))
+            ORDER BY nullif(expiry,'') COLLATE "C") FILTER(WHERE quantity>0),'[]') END FROM totals
+$$;
+
+CREATE FUNCTION webos_field_service.van_stock_check(k webos_field_service.van_stock,doc jsonb) RETURNS void
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE data jsonb:=doc#>'{backup,data}';
+BEGIN
+    IF NOT EXISTS(SELECT FROM jsonb_array_elements(data->'locations') l WHERE (l->>'id',l->>'name')=(k.warehouse,k.warehouse_name))
+       OR NOT EXISTS(SELECT FROM jsonb_array_elements(data->'locations') l WHERE (l->>'id',l->>'name')=(k.van,k.van_name))
+       OR EXISTS(SELECT FROM webos_field_service.van_stock_line l WHERE l.kit=k.id AND NOT EXISTS(
+          SELECT FROM jsonb_array_elements(data->'products') p WHERE (p->>'id',p->>'sku',p->>'unit',(p->>'trackExpiry')::boolean)
+          =(l.product,l.sku,l.unit,l.track_expiry) AND p->'archived' IS DISTINCT FROM 'true' AND p->>'kit' IS DISTINCT FROM 'sell')) THEN
+        RAISE EXCEPTION 'Retain the warehouse, van and issued parts until reconciliation' USING ERRCODE='WF409';
+    END IF;
+END $$;
+
+CREATE FUNCTION webos_field_service.van_stock_protect() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE k webos_field_service.van_stock; doc jsonb; data jsonb;
+BEGIN
+    FOR k IN SELECT * FROM webos_field_service.van_stock s WHERE (s.manager,s.stockroom)=(NEW.subject,NEW.id)
+         AND s.issued_at IS NOT NULL AND s.returned_at IS NULL LOOP
+        IF doc IS NULL THEN doc:=webos_inventory.read_native(NEW.subject,NEW.id,NEW.ordinal); END IF;
+        PERFORM webos_field_service.van_stock_check(k,doc);
+    END LOOP;
+    IF doc IS NULL THEN RETURN NEW; END IF;
+    data:=doc#>'{backup,data,products}';
+    IF EXISTS(
+        WITH held AS (SELECT s.van,l.product,sum(l.allocated-coalesce(l.installed,0))::numeric/1000 AS quantity
+            FROM webos_field_service.van_stock s JOIN webos_field_service.van_stock_line l ON l.kit=s.id
+            WHERE (s.manager,s.stockroom)=(NEW.subject,NEW.id) AND s.issued_at IS NOT NULL AND s.returned_at IS NULL
+            GROUP BY s.van,l.product)
+        SELECT FROM held h JOIN LATERAL jsonb_array_elements(data) p ON p->>'id'=h.product
+        WHERE coalesce((p->'stock'->>h.van)::numeric,0)<h.quantity
+    ) OR EXISTS(
+        WITH held_lots AS (
+            SELECT s.van,l.product,x->>'date' AS expiry,sum((x->>'qty')::numeric) AS quantity
+            FROM webos_field_service.van_stock s JOIN webos_field_service.van_stock_line l ON l.kit=s.id
+            CROSS JOIN LATERAL jsonb_array_elements(
+              webos_field_service.van_stock_lot_difference(l.issued_lots,l.installed_lots)) x
+            WHERE (s.manager,s.stockroom)=(NEW.subject,NEW.id) AND s.issued_at IS NOT NULL AND s.returned_at IS NULL
+              AND l.track_expiry GROUP BY s.van,l.product,x->>'date')
+        SELECT FROM held_lots h JOIN LATERAL jsonb_array_elements(data) p ON p->>'id'=h.product
+        WHERE coalesce((SELECT (x->>'qty')::numeric FROM jsonb_array_elements(p->'lots'->h.van) x WHERE x->>'date'=h.expiry),0)<h.quantity
+    ) THEN RAISE EXCEPTION 'The van must retain parts already issued to a job' USING ERRCODE='WF409'; END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER field_service_van_stock_protect AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='inventory/1-json-1') EXECUTE FUNCTION webos_field_service.van_stock_protect();
+
+CREATE FUNCTION webos_field_service.van_stock_move(k webos_field_service.van_stock,who text,phase text,amounts jsonb)
+RETURNS bigint LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE f webos_files.current_app_project; doc jsonb; l webos_field_service.van_stock_line; p record;
+    amount bigint; units numeric; held jsonb; moved jsonb; after_lots jsonb; updated jsonb; events jsonb:='[]';
+    source text:=CASE WHEN phase='issue' THEN k.warehouse ELSE k.van END;
+    destination text:=CASE phase WHEN 'issue' THEN k.van WHEN 'return' THEN k.warehouse END;
+    stamp timestamptz:=clock_timestamp(); at_ms bigint:=floor(extract(epoch FROM stamp)*1000);
+BEGIN
+    f:=webos_inventory.wholesale_source(k.manager,k.business,k.stockroom,NULL,'inventory/1-json-1');
+    doc:=webos_inventory.read_native(f.subject,f.id,f.ordinal);
+    PERFORM webos_field_service.van_stock_check(k,doc);
+    FOR l IN SELECT * FROM webos_field_service.van_stock_line a WHERE a.kit=k.id ORDER BY a.position LOOP
+        SELECT p1.value,p1.n INTO STRICT p FROM jsonb_array_elements(doc#>'{backup,data,products}')
+            WITH ORDINALITY p1(value,n) WHERE p1.value->>'id'=l.product;
+        amount:=CASE phase WHEN 'issue' THEN l.allocated WHEN 'return' THEN l.allocated-coalesce(l.installed,0)
+           ELSE webos_inventory.units(amounts->(l.position-1),l.unit='each') END;
+        IF amount<0 OR amount>l.allocated THEN
+            RAISE EXCEPTION 'Report quantities between zero and the issued amount' USING ERRCODE='22023'; END IF;
+        units:=amount::numeric/1000;
+        moved:=NULL;
+        IF l.track_expiry THEN
+            held:=CASE WHEN phase='issue' THEN p.value->'lots'->source
+                    ELSE webos_field_service.van_stock_lot_difference(l.issued_lots,l.installed_lots) END;
+            moved:=webos_inventory.branch_transfer_take_lots(jsonb_build_object('lots',jsonb_build_object(source,coalesce(held,'[]'))),
+                source,units);
+            IF coalesce((SELECT sum((lot->>'qty')::numeric) FROM jsonb_array_elements(moved) lot),0)<>units THEN
+                RAISE EXCEPTION 'The assigned expiry lots are unavailable' USING ERRCODE='WF409'; END IF;
+        END IF;
+        IF phase='issue' THEN
+            UPDATE webos_field_service.van_stock_line SET issued_lots=moved WHERE (kit,position)=(k.id,l.position);
+        ELSIF phase='install' THEN
+            UPDATE webos_field_service.van_stock_line SET installed=amount,installed_lots=moved WHERE (kit,position)=(k.id,l.position);
+        END IF;
+        IF amount=0 THEN CONTINUE; END IF;
+        updated:=webos_inventory.apply_movement(p.value,source,-units,at_ms);
+        IF l.track_expiry THEN
+            after_lots:=webos_field_service.van_stock_lot_difference(p.value->'lots'->source,moved);
+            IF after_lots IS NULL THEN RAISE EXCEPTION 'The issued lot is missing from this location' USING ERRCODE='WF409'; END IF;
+            updated:=jsonb_set(updated,'{lots}',CASE WHEN after_lots='[]' THEN (updated->'lots')-source
+                       ELSE jsonb_set(updated->'lots',ARRAY[source],after_lots) END);
+        END IF;
+        IF destination IS NOT NULL THEN
+            updated:=webos_inventory.apply_movement(updated,destination,units,at_ms);
+            IF l.track_expiry THEN
+                after_lots:=webos_inventory.branch_transfer_put_lots(p.value,moved,destination);
+                updated:=jsonb_set(updated,ARRAY['lots',destination],after_lots);
+            END IF;
+        END IF;
+        doc:=jsonb_set(doc,ARRAY['backup','data','products',(p.n-1)::text],updated);
+        events:=events||jsonb_build_array(jsonb_strip_nulls(jsonb_build_object(
+            'id','van-'||phase||'-'||k.id||'-'||l.position,'at',at_ms,'kind',CASE WHEN phase='install' THEN 'remove' ELSE 'move' END,
+            'productId',l.product,'name',l.label,'unit',l.unit,'quantity',updated->'quantity',
+            'delta',CASE WHEN phase='install' THEN -units END,'moved',CASE WHEN phase<>'install' THEN units END,
+            'reason',CASE WHEN phase='install' THEN 'internal' END,'vanStock',k.id,'phase',phase,'locationId',source,
+            'locationName',CASE WHEN phase='issue' THEN k.warehouse_name ELSE k.van_name END,'toLocationId',destination,
+            'toLocationName',CASE phase WHEN 'issue' THEN k.van_name WHEN 'return' THEN k.warehouse_name END,
+            'note',k.job_title||' · Visit '||k.assignment)));
+    END LOOP;
+    doc:=jsonb_set(doc,'{backup,data,activity}',events||(doc#>'{backup,data,activity}'));
+    RETURN webos_inventory.production_stock_edition(f,doc,who,stamp);
+END $$;
+
+CREATE FUNCTION webos_field_service.van_stock_issue(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.van_stock_actor('replace'); k webos_field_service.van_stock; posted bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    k:=webos_field_service.van_stock_access(wanted,who,'warehouse');
+    IF k.canceled_at IS NOT NULL THEN RAISE EXCEPTION 'This parts plan was canceled' USING ERRCODE='WF409'; END IF;
+    IF k.issue_revision IS NULL THEN
+        PERFORM webos_field_service.van_stock_open_visit(k);
+        UPDATE webos_field_service.van_stock SET issued_at=clock_timestamp() WHERE id=k.id;
+        posted:=webos_field_service.van_stock_move(k,who,'issue',NULL);
+        UPDATE webos_field_service.van_stock SET issue_revision=posted WHERE id=k.id;
+    END IF;
+    RETURN webos_field_service.van_stock_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_field_service.van_stock_install(wanted uuid,amounts jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.van_stock_actor('replace'); k webos_field_service.van_stock; posted bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    k:=webos_field_service.van_stock_access(wanted,who,'technician');
+    IF k.issue_revision IS NULL THEN RAISE EXCEPTION 'Wait for the signed warehouse issue' USING ERRCODE='WF409'; END IF;
+    IF jsonb_typeof(amounts) IS DISTINCT FROM 'array' OR jsonb_array_length(amounts)<>
+          (SELECT count(*) FROM webos_field_service.van_stock_line l WHERE l.kit=k.id) THEN
+        RAISE EXCEPTION 'Enter an installed quantity for each issued part' USING ERRCODE='22023'; END IF;
+    IF k.install_revision IS NOT NULL THEN
+        IF amounts IS DISTINCT FROM (SELECT jsonb_agg(l.installed/1000.0 ORDER BY l.position)
+             FROM webos_field_service.van_stock_line l WHERE l.kit=k.id) THEN
+            RAISE EXCEPTION 'This visit already has signed installed quantities' USING ERRCODE='WF409'; END IF;
+    ELSE
+        PERFORM webos_field_service.van_stock_open_visit(k);
+        posted:=webos_field_service.van_stock_move(k,who,'install',amounts);
+        UPDATE webos_field_service.van_stock SET installed_at=clock_timestamp(),install_revision=posted,
+            returned_at=CASE WHEN NOT EXISTS(SELECT FROM webos_field_service.van_stock_line l
+                WHERE l.kit=k.id AND l.installed<l.allocated) THEN clock_timestamp() END WHERE id=k.id;
+    END IF;
+    RETURN webos_field_service.van_stock_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_field_service.van_stock_return(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.van_stock_actor('replace'); k webos_field_service.van_stock; posted bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    k:=webos_field_service.van_stock_access(wanted,who,'warehouse');
+    IF k.issue_revision IS NULL OR (k.install_revision IS NULL AND NOT EXISTS(
+           SELECT FROM webos_field_service.visit_assignment a WHERE a.id=k.assignment
+              AND (a.revoked_at IS NOT NULL OR a.expires_at<=clock_timestamp()))) THEN
+        RAISE EXCEPTION 'Wait for the technician to sign the installed quantities' USING ERRCODE='WF409';
+    END IF;
+    IF k.returned_at IS NULL THEN
+        UPDATE webos_field_service.van_stock SET returned_at=clock_timestamp() WHERE id=k.id;
+        posted:=webos_field_service.van_stock_move(k,who,'return',NULL);
+        UPDATE webos_field_service.van_stock SET return_revision=posted WHERE id=k.id;
+    END IF;
+    RETURN webos_field_service.van_stock_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_field_service.van_stock_cancel(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.van_stock_actor('replace'); k webos_field_service.van_stock;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    k:=webos_field_service.van_stock_access(wanted,who,'manager');
+    IF k.issue_revision IS NOT NULL THEN RAISE EXCEPTION 'This issue already placed parts in the van' USING ERRCODE='WF409'; END IF;
+    UPDATE webos_field_service.van_stock SET canceled_at=clock_timestamp() WHERE id=k.id AND canceled_at IS NULL;
+    RETURN webos_field_service.van_stock_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_field_service.van_stock_before_completion() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    IF EXISTS(SELECT FROM webos_field_service.van_stock k WHERE k.assignment=NEW.assignment
+         AND k.issued_at IS NOT NULL AND k.install_revision IS NULL) THEN
+        RAISE EXCEPTION 'Sign the installed van stock before completing this visit' USING ERRCODE='WF409';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER van_stock_before_completion BEFORE INSERT ON webos_field_service.visit_receipt
+FOR EACH ROW EXECUTE FUNCTION webos_field_service.van_stock_before_completion();
+
+CREATE FUNCTION webos_field_service.van_stock_invoice(wanted uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_field_service.van_stock_actor('replace'); k webos_field_service.van_stock; f webos_files.current_app_project;
+    prior webos_field_service.van_stock_bill; doc jsonb; inv jsonb; lines jsonb; saved record; issue_day date; path text[];
+    customer_id text; number_value text:='VP-'||upper(left(replace(wanted::text,'-',''),12)); inv_id text:='van-parts-'||wanted;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    k:=webos_field_service.van_stock_access(wanted,who,'manager');
+    SELECT * INTO prior FROM webos_field_service.van_stock_bill b WHERE b.kit=k.id;
+    IF FOUND THEN
+        IF prior.book<>project_id THEN RAISE EXCEPTION 'These installed parts already have an invoice' USING ERRCODE='WF409'; END IF;
+        RETURN webos_field_service.van_stock_details(wanted);
+    END IF;
+    IF k.returned_at IS NULL OR NOT EXISTS(SELECT FROM webos_field_service.visit_receipt v WHERE v.assignment=k.assignment) THEN
+        RAISE EXCEPTION 'Complete the visit and reconcile the remaining parts before billing' USING ERRCODE='WF409'; END IF;
+    f:=webos_field_service.start_client_source(who,k.business,project_id,expected,'invoicing/1-json-1');
+    doc:=webos_invoice.read_native(f.subject,f.id,f.ordinal);
+    SELECT jsonb_agg(jsonb_build_object('id','van-'||wanted||'-'||l.position,'name',l.bill_label,
+        'qty',trim_scale(l.installed/1000.0),'rate',trim_scale(l.rate_cents/100.0),'unit',l.unit,
+        'details',l.sku||' · Installed on '||k.job_day||' · Visit '||k.assignment) ORDER BY l.position)
+        INTO lines FROM webos_field_service.van_stock_line l WHERE l.kit=k.id AND l.installed>0;
+    IF lines IS NULL THEN RAISE EXCEPTION 'There are no installed parts to bill for this visit' USING ERRCODE='WF409'; END IF;
+    IF EXISTS(SELECT FROM webos_invoice.documents(doc) d WHERE d.body->>'number'=number_value OR d.body->>'id'=inv_id) THEN
+        RAISE EXCEPTION 'This parts invoice identity is already used' USING ERRCODE='WF409'; END IF;
+    customer_id:=k.customer->>'id';
+    IF NOT EXISTS(SELECT FROM jsonb_array_elements(doc#>'{backup,clients}') c WHERE c->>'id'=customer_id) THEN
+        doc:=jsonb_set(doc,'{backup,clients}',(doc#>'{backup,clients}')||jsonb_build_array(
+            jsonb_strip_nulls(k.customer||jsonb_build_object('currency',k.currency))));
+    ELSIF EXISTS(SELECT FROM jsonb_array_elements(doc#>'{backup,clients}') c WHERE c->>'id'=customer_id AND
+          (c->>'deletedAt' IS NOT NULL OR c->>'name' IS DISTINCT FROM k.customer->>'name')) THEN
+        RAISE EXCEPTION 'Restore the saved customer before billing these parts' USING ERRCODE='WF409';
+    END IF;
+    issue_day:=(clock_timestamp() AT TIME ZONE k.zone)::date;
+    inv:=jsonb_build_object('id',inv_id,'kind','invoice','status','draft','number',number_value,'clientId',customer_id,
+        'currency',k.currency,'issueDate',issue_day,'dueDate',issue_day+14,'reference','Installed parts '||k.assignment,
+        'notes',k.job_title||' · Service on '||k.job_day,'items',lines,'taxes','[]'::jsonb,
+        'taxInclusive',false,'discountType','none','discountValue',0,'payments','[]'::jsonb);
+    path:=ARRAY['backup','docs',extract(year FROM issue_day)::integer::text];
+    doc:=jsonb_set(doc,path,coalesce(doc#>path,'[]')||jsonb_build_array(inv));
+    SELECT * INTO STRICT saved FROM webos_invoice.save_project(f.id,f.title,expected,convert_to(doc::text,'UTF8'));
+    INSERT INTO webos_field_service.van_stock_bill(kit,owner_subject,book,bill,number,client,lines,draft)
+        VALUES(k.id,who,f.id,inv_id,number_value,customer_id,lines,
+              webos_exchange.reference(who,f.id,split_part(saved.revision,'.',2)::bigint));
+    RETURN webos_field_service.van_stock_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_field_service.van_stock_protect_invoice() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE b webos_field_service.van_stock_bill; k webos_field_service.van_stock; doc jsonb; invoice jsonb; items jsonb;
+BEGIN
+    FOR b IN SELECT * FROM webos_field_service.van_stock_bill x WHERE (x.owner_subject,x.book)=(NEW.subject,NEW.id) LOOP
+        IF doc IS NULL THEN doc:=webos_invoice.read_native(NEW.subject,NEW.id,NEW.ordinal); END IF;
+        SELECT * INTO STRICT k FROM webos_field_service.van_stock WHERE id=b.kit;
+        SELECT d.body INTO invoice FROM webos_invoice.documents(doc) d WHERE d.body->>'id'=b.bill;
+        SELECT jsonb_agg(jsonb_build_object('id',x->>'id','name',x->>'name','qty',(x->>'qty')::numeric,
+           'rate',(x->>'rate')::numeric,'unit',x->>'unit','details',x->>'details') ORDER BY n)
+           INTO items FROM jsonb_array_elements(invoice->'items') WITH ORDINALITY a(x,n);
+        IF (invoice->>'kind',invoice->>'number',invoice->>'clientId',invoice->>'currency',invoice->>'reference',items)
+           IS DISTINCT FROM ('invoice',b.number,b.client,k.currency,'Installed parts '||k.assignment,b.lines)
+           OR invoice->>'deletedAt' IS NOT NULL OR invoice->>'status' NOT IN ('draft','sent','void')
+           OR (b.issued IS NOT NULL AND invoice->>'status'='draft') THEN
+            RAISE EXCEPTION 'Keep the signed installed quantities and saved customer rates' USING ERRCODE='WF409';
+        END IF;
+        IF invoice->>'status'='sent' AND b.issued IS NULL THEN
+            UPDATE webos_field_service.van_stock_bill SET issued=webos_exchange.reference(NEW.subject,NEW.id,NEW.ordinal) WHERE kit=b.kit;
+        END IF;
+    END LOOP;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER field_service_van_stock_protect_invoice AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='invoicing/1-json-1') EXECUTE FUNCTION webos_field_service.van_stock_protect_invoice();
+
+REVOKE ALL ON webos_field_service.van_stock,webos_field_service.van_stock_line,webos_field_service.van_stock_bill FROM PUBLIC;
+REVOKE ALL ON FUNCTION webos_field_service.van_stock_actor(text),webos_field_service.van_stock_roles(webos_field_service.van_stock,text),
+    webos_field_service.van_stock_access(uuid,text,text),webos_field_service.van_stock_state(webos_field_service.van_stock),
+    webos_field_service.van_stock_visits(text,uuid,bigint,uuid),webos_field_service.van_stock_list(),webos_field_service.van_stock_details(uuid),
+    webos_field_service.van_stock_options(uuid,uuid,text,uuid,text),
+    webos_field_service.van_stock_plan(uuid,uuid,uuid,text,uuid,text,uuid,text,text,text,jsonb),
+    webos_field_service.van_stock_open_visit(webos_field_service.van_stock),
+    webos_field_service.van_stock_check_native_charge(uuid,jsonb),webos_field_service.van_stock_protect_field(),
+    webos_field_service.van_stock_lot_difference(jsonb,jsonb),webos_field_service.van_stock_check(webos_field_service.van_stock,jsonb),
+    webos_field_service.van_stock_protect(),webos_field_service.van_stock_move(webos_field_service.van_stock,text,text,jsonb),
+    webos_field_service.van_stock_issue(uuid),webos_field_service.van_stock_install(uuid,jsonb),webos_field_service.van_stock_return(uuid),
+    webos_field_service.van_stock_cancel(uuid),webos_field_service.van_stock_before_completion(),
+    webos_field_service.van_stock_invoice(uuid,uuid,text),webos_field_service.van_stock_protect_invoice() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_field_service.van_stock_list(),webos_field_service.van_stock_details(uuid),
+    webos_field_service.van_stock_options(uuid,uuid,text,uuid,text),
+    webos_field_service.van_stock_plan(uuid,uuid,uuid,text,uuid,text,uuid,text,text,text,jsonb),
+    webos_field_service.van_stock_issue(uuid),webos_field_service.van_stock_install(uuid,jsonb),webos_field_service.van_stock_return(uuid),
+    webos_field_service.van_stock_cancel(uuid),webos_field_service.van_stock_invoice(uuid,uuid,text) TO :"files_role";
+COMMIT;

@@ -46,6 +46,9 @@ export function mount(host) {
     }
     installFirstClientVisits(view,context,controller.signal);
     installWorkQuotes(view,host,context,controller.signal);
+    const {installVanStock} = await import('./van-stock.mjs');
+    if (!context.valid() || controller.signal.aborted) return;
+    installVanStock(view,context,controller.signal,true);
     installWorkVisits(view, context, controller.signal, {vacancy,restoration,equipment,warranty,metering,publicWorks});
   }).catch(error => {
     if (!controller.signal.aborted && ![403,404].includes(error.status)) console.warn('Field Service team controls unavailable.', error.message);
