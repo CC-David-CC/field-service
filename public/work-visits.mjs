@@ -20,7 +20,7 @@ function input(name, type = 'text') {
   return node;
 }
 
-export function installWorkVisits(studio, context, signal, vacancy) {
+export function installWorkVisits(studio, context, signal, vacancy, restoration) {
   const launch = element('button', 'Team visits');
   launch.type = 'button';
   studio.element.querySelector('.binary-studio-tools').append(launch);
@@ -109,9 +109,13 @@ export function installWorkVisits(studio, context, signal, vacancy) {
 
     async function showAssignments() {
       const {visits} = await request('visit-list');
-      const checks = vacancy && visits.length ? (await vacancy.list()).checks : [];
+      const [checks, losses] = await Promise.all([
+        vacancy && visits.length ? vacancy.list() : {checks:[]},
+        restoration && visits.length ? restoration.list() : {assignments:[]},
+      ]);
       current();
-      const inspections = new Set(checks.map(check => check.id));
+      const inspections = new Set(checks.checks.map(check => check.id));
+      const restorationVisits = new Set(losses.assignments);
       personal.replaceChildren(element('h3', 'My assigned visits'), element('p', 'Your WebOS account ID is ' + context.owner),
         button('Refresh assignments', showAssignments));
       const list = element('ul');
@@ -123,6 +127,11 @@ export function installWorkVisits(studio, context, signal, vacancy) {
           item.append(button(visit.acceptedRevision ? 'Review signed check' : 'Open property check', () => {
             dialog.addEventListener('close', () => vacancy.open(visit.assignment), {once:true});
             dialog.close();
+          }));
+        } else if (restorationVisits.has(visit.assignment)) {
+          item.append(button('Open restoration', () => {
+            dialog.close();
+            restoration.open();
           }));
         } else if (visit.acceptedRevision) item.append(element('p', 'Completed in revision ' + visit.acceptedRevision));
         else {

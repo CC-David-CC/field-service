@@ -20,14 +20,21 @@ export function mount(host) {
     const {installVacantProperty} = await import('./vacant-property.mjs');
     const vacancy = installVacantProperty(view, context, controller.signal, false);
     const {installWorkVisits} = await import('./native/work-visits.mjs');
-    if (context.valid() && !controller.signal.aborted) installWorkVisits(view, context, controller.signal, vacancy);
+    if (!context.valid() || controller.signal.aborted) return;
+    let restoration;
     if (context.valid() && !controller.signal.aborted && host.desktop.appAvailable?.('turnover')) {
+      const launchTurnover = () => host.desktop.launch('turnover');
       const cleaning = document.createElement('button');
       cleaning.type = 'button';
       cleaning.textContent = 'Contract cleaning review';
-      cleaning.addEventListener('click', () => host.desktop.launch('turnover'), {signal:controller.signal});
+      cleaning.addEventListener('click', launchTurnover, {signal:controller.signal});
       view.element.querySelector('.binary-studio-tools').append(cleaning);
+      restoration = {
+        list:() => context.files.request('restoration-list',{resource:'turnover'}),
+        open:launchTurnover,
+      };
     }
+    installWorkVisits(view, context, controller.signal, vacancy, restoration);
   }).catch(error => {
     if (!controller.signal.aborted && ![403,404].includes(error.status)) console.warn('Field Service team controls unavailable.', error.message);
   });
