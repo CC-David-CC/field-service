@@ -19,6 +19,13 @@ export function mount(host) {
     installResidentRepairs(view, context, controller.signal, 'field');
     const {installWorkVisits} = await import('./native/work-visits.mjs');
     if (context.valid() && !controller.signal.aborted) installWorkVisits(view, context, controller.signal);
+    if (context.valid() && !controller.signal.aborted && host.desktop.appAvailable?.('turnover')) {
+      const cleaning = document.createElement('button');
+      cleaning.type = 'button';
+      cleaning.textContent = 'Contract cleaning review';
+      cleaning.addEventListener('click', () => host.desktop.launch('turnover'), {signal:controller.signal});
+      view.element.querySelector('.binary-studio-tools').append(cleaning);
+    }
   }).catch(error => {
     if (!controller.signal.aborted && ![403,404].includes(error.status)) console.warn('Field Service team controls unavailable.', error.message);
   });
