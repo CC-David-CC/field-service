@@ -17,8 +17,10 @@ export function mount(host) {
     if (!context.valid() || controller.signal.aborted) return;
     const {installResidentRepairs} = await import('./resident-repairs.mjs');
     installResidentRepairs(view, context, controller.signal, 'field');
+    const {installVacantProperty} = await import('./vacant-property.mjs');
+    const vacancy = installVacantProperty(view, context, controller.signal, false);
     const {installWorkVisits} = await import('./native/work-visits.mjs');
-    if (context.valid() && !controller.signal.aborted) installWorkVisits(view, context, controller.signal);
+    if (context.valid() && !controller.signal.aborted) installWorkVisits(view, context, controller.signal, vacancy);
     if (context.valid() && !controller.signal.aborted && host.desktop.appAvailable?.('turnover')) {
       const cleaning = document.createElement('button');
       cleaning.type = 'button';

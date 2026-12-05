@@ -20,7 +20,7 @@ function input(name, type = 'text') {
   return node;
 }
 
-export function installWorkVisits(studio, context, signal) {
+export function installWorkVisits(studio, context, signal, vacancy) {
   const launch = element('button', 'Team visits');
   launch.type = 'button';
   studio.element.querySelector('.binary-studio-tools').append(launch);
@@ -109,6 +109,9 @@ export function installWorkVisits(studio, context, signal) {
 
     async function showAssignments() {
       const {visits} = await request('visit-list');
+      const checks = vacancy && visits.length ? (await vacancy.list()).checks : [];
+      current();
+      const inspections = new Set(checks.map(check => check.id));
       personal.replaceChildren(element('h3', 'My assigned visits'), element('p', 'Your WebOS account ID is ' + context.owner),
         button('Refresh assignments', showAssignments));
       const list = element('ul');
@@ -116,7 +119,12 @@ export function installWorkVisits(studio, context, signal) {
         const item = element('li');
         item.append(element('p', [visit.businessName,visit.title,visit.date,visit.start,visit.end].filter(Boolean).join(' · ')));
         if (visit.notes) item.append(element('p', visit.notes));
-        if (visit.acceptedRevision) item.append(element('p', 'Completed in revision ' + visit.acceptedRevision));
+        if (inspections.has(visit.assignment)) {
+          item.append(button(visit.acceptedRevision ? 'Review signed check' : 'Open property check', () => {
+            dialog.addEventListener('close', () => vacancy.open(visit.assignment), {once:true});
+            dialog.close();
+          }));
+        } else if (visit.acceptedRevision) item.append(element('p', 'Completed in revision ' + visit.acceptedRevision));
         else {
           const key = visit.assignment + '.' + visit.revision;
           if (!requestIds.has(key)) requestIds.set(key, crypto.randomUUID());

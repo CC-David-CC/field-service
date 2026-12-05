@@ -117,7 +117,7 @@ def dispatch(store, principal, request):
         team = identifier(request['business'])
         accepted = revision(request['revision'])
         if operation == 'visit-complete':
-            return db.execute('SELECT webos_field_service.complete_visit(%s,%s,%s,%s)',
+            return db.execute('SELECT webos_field_service.complete_standalone_visit(%s,%s,%s,%s)',
                 (team,identifier(request['assignment']),identifier(request['requestId']),accepted)).fetchone()[0]
         target = identifier(request['project']) if catalog else list(parts(request['path']))
         if catalog:
