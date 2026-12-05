@@ -15,6 +15,8 @@ export function mount(host) {
   view.ready.then(async () => {
     const context = await host.storage.workspaceFileContext();
     if (!context.valid() || controller.signal.aborted) return;
+    const {installResidentRepairs} = await import('./resident-repairs.mjs');
+    installResidentRepairs(view, context, controller.signal, 'field');
     const {installWorkVisits} = await import('./native/work-visits.mjs');
     if (context.valid() && !controller.signal.aborted) installWorkVisits(view, context, controller.signal);
   }).catch(error => {
