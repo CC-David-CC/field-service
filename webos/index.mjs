@@ -4,9 +4,11 @@ import manifest from './app.json' with {type:'json'};
 const projectStore = createAppProjectStore({resource:manifest.id, name:manifest.name, maxBytes:128 * 1024 * 1024});
 
 export function mount(host) {
+  const target = host.w.recordContext;
   const view = mountBinaryStudio(host, {
     name:manifest.name, extension:manifest.extension, openExtensions:[manifest.extension],
     browserSession:true, scopedStorage:true, projectStore, branchApp:manifest.id,
+    managedRecord:target?.project ? target : undefined,
   });
   if (host.session().public.kind !== 'registered') return view;
   const controller = new AbortController();
@@ -55,7 +57,8 @@ export function mount(host) {
     const {installVanStock} = await import('./van-stock.mjs');
     if (!context.valid() || controller.signal.aborted) return;
     installVanStock(view,context,controller.signal,true);
-    installWorkVisits(view, context, controller.signal, {vacancy,restoration,equipment,warranty,metering,publicWorks});
+    installWorkVisits(view, context, controller.signal, {vacancy,restoration,equipment,warranty,metering,publicWorks,
+      preferredAssignment:target?.project ? undefined : target?.assignment});
   }).catch(error => {
     if (!controller.signal.aborted && ![403,404].includes(error.status)) console.warn('Field Service team controls unavailable.', error.message);
   });

@@ -109,6 +109,14 @@ window.mountJsonProject({
         changed = onChange;
         switchBranch(branches[0]);
       },
+      openRecord({branch,job,id}) {
+        const selected = branch==='@primary' ? branches[0] : branches.find(item=>item.profile?.id===branch);
+        const saved = selected?.store.get('jobs',job);
+        if (!saved?.visits?.some(visit=>visit.id===id)) return false;
+        if (selected!==active) switchBranch(selected);
+        location.hash = '#/jobs/'+encodeURIComponent(job)+'?visit='+encodeURIComponent(id);
+        return true;
+      },
       async snapshot() {
         const [primary, ...rest] = await Promise.all(branches.map(async (branch) => ({
           branch: branch.profile, document: await snapshotBranch(branch),

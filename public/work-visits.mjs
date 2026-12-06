@@ -22,13 +22,13 @@ function input(name, type = 'text') {
   return node;
 }
 
-export function installWorkVisits(studio, context, signal, {vacancy,restoration,equipment,warranty,metering,publicWorks}) {
+export function installWorkVisits(studio, context, signal, {vacancy,restoration,equipment,warranty,metering,publicWorks,preferredAssignment}) {
   const launch = element('button', 'Team visits');
   launch.type = 'button';
   studio.element.querySelector('.binary-studio-tools').append(launch);
-  launch.addEventListener('click', open, {signal});
+  launch.addEventListener('click', () => open(), {signal});
 
-  function open() {
+  function open(assignment) {
     if (studio.element.querySelector('.field-service-team-visits')) return;
     const dialog = element('dialog');
     dialog.className = 'field-service-team-visits';
@@ -110,7 +110,9 @@ export function installWorkVisits(studio, context, signal, {vacancy,restoration,
     }
 
     async function showAssignments() {
-      const {visits} = await request('visit-list');
+      const result = await request('visit-list');
+      const visits = assignment ? result.visits.filter(row => row.assignment === assignment) : result.visits;
+      if (assignment && !visits.length) throw Error('This visit is no longer assigned to you.');
       const [checks, losses, service, callbacks, readings, works] = await Promise.all([
         vacancy && visits.length ? vacancy.list() : {checks:[]},
         restoration && visits.length ? restoration.list() : {assignments:[]},
@@ -128,6 +130,11 @@ export function installWorkVisits(studio, context, signal, {vacancy,restoration,
       const worksVisits = new Set(works.map(row => row.assignment));
       personal.replaceChildren(element('h3', 'My assigned visits'), element('p', 'Your WebOS account ID is ' + context.owner),
         button('Refresh assignments', showAssignments));
+      if (assignment) personal.append(button('All visits', async () => {
+        assignment = null;
+        await showAssignments();
+        await showManager();
+      }));
       const list = element('ul');
       for (const visit of visits) {
         const item = element('li');
@@ -327,6 +334,7 @@ export function installWorkVisits(studio, context, signal, {vacancy,restoration,
       administration.append(checks);
     }
 
-    void run(async () => { await showAssignments(); await showManager(); });
+    void run(async () => { await showAssignments(); if (!assignment) await showManager(); });
   }
+  if (preferredAssignment) open(preferredAssignment);
 }

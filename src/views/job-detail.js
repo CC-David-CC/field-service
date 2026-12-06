@@ -31,6 +31,7 @@ export function render(ctx) {
   const store = app.store;
   const fileScope = currentProjectFiles();
   const id = ctx.params.id;
+  const requestedVisit = ctx.query?.visit;
   let showAllDone = false;
   let showAllOpen = false;
   let refocus = null;
@@ -144,8 +145,9 @@ export function render(ctx) {
 
     // ---- Visits --------------------------------------------------------------
     const sorted = [...visits].sort((a, b) => (a.date || '9').localeCompare(b.date || '9'));
-    const open = sorted.filter((v) => !v.completedAt);
-    const completed = sorted.filter((v) => v.completedAt).reverse();
+    const selectedVisits = requestedVisit ? sorted.filter(v => v.id === requestedVisit) : sorted;
+    const open = selectedVisits.filter((v) => !v.completedAt);
+    const completed = selectedVisits.filter((v) => v.completedAt).reverse();
     const visitRow = (v) => {
       const late = !v.completedAt && v.date && v.date < today;
       const inv = v.invoiceId ? store.get('invoices', v.invoiceId) : null;
@@ -177,6 +179,7 @@ export function render(ctx) {
     const visitsCard = h(
       'section.card',
       h('div.card-head', h('h2.grow', 'Visits', h('span.count', ` ${done.length} of ${visits.filter((v) => v.date || v.completedAt).length} done`)), h('button.btn.sm', { type: 'button', onClick: () => visitDialog(job.id) }, icon('plus', 14), 'Add visit')),
+      requestedVisit ? h('a.btn.sm', {href:'#/jobs/'+encodeURIComponent(job.id)}, 'All visits') : null,
       h(
         'div.card-body.flush',
         open.length ? [h('div.menu-label', { style: { padding: '12px 18px 2px' } }, 'Open'), ...(showAllOpen ? open : open.slice(0, 5)).map(visitRow)] : null,
