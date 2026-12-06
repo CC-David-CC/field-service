@@ -331,7 +331,7 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE who text:=webos_field_service.start_client_actor('replace'); c webos_field_service.vendor_bill_case;
     a webos_field_service.vendor_bill_agreement; f webos_files.current_app_project; prior webos_field_service.vendor_bill_invoice;
     doc jsonb; invoice_doc jsonb; lines jsonb; saved record; total_value bigint; scheduled date;
-    client_name text; client_key text:='property-client-'||wanted; path text[];
+    client_name text; client_key text; path text[];
     invoice_id text:='property-service-'||wanted; invoice_number text:='PS-'||upper(left(replace(wanted::text,'-',''),16));
 BEGIN
     PERFORM pg_advisory_xact_lock(4831,0);
@@ -361,12 +361,18 @@ BEGIN
     PERFORM webos_teams.bind_app_project(a.vendor_team,f.id,expected,'invoicing/1-json-1');
     doc:=webos_invoice.read_native(f.subject,f.id,f.ordinal);
     SELECT b.name INTO STRICT client_name FROM webos_teams.business b WHERE b.id=c.business;
-    IF EXISTS(SELECT FROM jsonb_array_elements(doc#>'{backup,clients}') customers WHERE customers->>'id'=client_key)
-       OR EXISTS(SELECT FROM webos_invoice.documents(doc) d
+    client_key:='property-client-'||c.business;
+    IF EXISTS(SELECT FROM webos_invoice.documents(doc) d
            WHERE d.body->>'number'=invoice_number OR d.body->>'id'=invoice_id) THEN
         RAISE EXCEPTION 'Choose an invoice book without an unrelated copy of this bill' USING ERRCODE='WF409'; END IF;
-    doc:=jsonb_set(doc,'{backup,clients}',(doc#>'{backup,clients}')||jsonb_build_array(
-        jsonb_build_object('id',client_key,'name',client_name,'currency','XCC')));
+    IF NOT EXISTS(SELECT FROM jsonb_array_elements(doc#>'{backup,clients}') customer WHERE customer->>'id'=client_key) THEN
+        doc:=jsonb_set(doc,'{backup,clients}',(doc#>'{backup,clients}')||jsonb_build_array(
+            jsonb_build_object('id',client_key,'name',client_name,'currency','XCC')));
+    ELSIF EXISTS(SELECT FROM jsonb_array_elements(doc#>'{backup,clients}') customer
+        WHERE customer->>'id'=client_key AND (customer->>'deletedAt' IS NOT NULL
+            OR (customer->>'name',customer->>'currency') IS DISTINCT FROM (client_name,'XCC'))) THEN
+        RAISE EXCEPTION 'Restore the original billing contact for this property organization' USING ERRCODE='WF409';
+    END IF;
     scheduled:=(now() AT TIME ZONE 'UTC')::date;
     invoice_doc:=jsonb_build_object('id',invoice_id,'kind','invoice','status','draft','number',invoice_number,
         'clientId',client_key,'currency','XCC','issueDate',scheduled,'dueDate',scheduled+14,
